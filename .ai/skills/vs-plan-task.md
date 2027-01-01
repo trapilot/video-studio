@@ -30,7 +30,7 @@ Turn a request into a spec that `vs-coder` can implement without making design d
    - acceptance criteria, each with a test or check;
    - verification commands.
 6. Split only when the parts are independent, otherwise keep one task.
-7. Assign to `vs-coder` with `vs-handoff`.
+7. Assign with `hub-workspace handoff <ws> <KEY> --to vs-coder`; the message names the spec and the task folder.
 
 ## Rules
 
