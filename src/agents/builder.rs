@@ -101,17 +101,15 @@ impl BuilderAgent {
         // Cloudflare account/key, so retries and key rotation stay consistent.
         let seed = stable_seed(&target_path);
 
-        let handles = storyboard
-            .shots
-            .iter()
-            .cloned()
-            .filter(|shot| !shot.dialogues.is_empty())
-            .map(|shot| {
-                let providers = state.services.providers.clone();
-                let config = state.config.clone();
-                let target_path = target_path.clone();
+        let mut tasks = tokio::task::JoinSet::new();
 
-                tokio::spawn(async move {
+        for shot in storyboard.shots.iter().cloned().filter(|shot| !shot.dialogues.is_empty()) {
+            let providers = state.services.providers.clone();
+            let config = state.config.clone();
+            let target_path = target_path.clone();
+
+            {
+                tasks.spawn(async move {
                     let assets = ShotAssets::new(&target_path, shot.shot_id);
                     assets.create_dir_all().await?;
 
@@ -154,20 +152,12 @@ impl BuilderAgent {
                         transition: shot.transition,
                         motion: shot.motion,
                     })
-                })
-            })
-            .collect::<Vec<_>>();
-        
-
-        let mut produced_shots = Vec::new();
-
-        for handle in handles {
-            let shot = handle
-                .await
-                .map_err(|e| e.to_string())??;
-
-            produced_shots.push(shot);
+                });
+            }
         }
+
+        // A failing shot stops the others (they would keep calling paid APIs).
+        let mut produced_shots = join_all_or_abort(tasks).await?;
 
         produced_shots.sort_by_key(|v| v.shot_id);
         
@@ -246,7 +236,7 @@ async fn text_to_image(
         .acquire(&provider)
         .await
         .ok_or_else(|| {
-            "Cloudflare unavailable: no usable CF_WORKER_KEY_n/CF_WORKER_ACCOUNT_n (or all keys blocked)".to_string()
+            "Cloudflare unavailable: no usable CF_WORKER_KEY/CF_WORKER_ACCOUNT (or all keys blocked)".to_string()
         })?;
 
     let image = guard
@@ -326,99 +316,59 @@ async fn text_to_audio(
     config: Arc<config::Config>,
     providers: Arc<provider::ProviderManager>,
 ) -> Result<(), String> {
+    if dialogues.is_empty() {
+        return Err("Shot has no dialogue".to_string());
+    }
+
     let engine = TtsEngine::detect(profile.language);
     let final_path = assets.audio_path.clone();
     let root_path = assets.root_path.clone();
+    let count = dialogues.len();
 
-    let mut audio_paths: Vec<(usize, String)> =
-        futures::stream::iter(dialogues.into_iter().enumerate())
-            .map(|(i, dialogue)| {
-                let segment_path = format!("{}/audio.part_{i}.wav", root_path);
-                let config = config.clone();
-                let providers = providers.clone();
+    // A retried job only synthesizes the segments that are not on disk yet.
+    let missing = missing_segments(&root_path, count);
 
-                async move {
-                    match engine {
-                        TtsEngine::Piper => piper_tts(&dialogue.text, &segment_path).await?,
-                        TtsEngine::ElevenLabs => {
-                            // The speaker's own voice if the character file sets one.
-                            let voice = profile
-                                .character(&dialogue.character)
-                                .and_then(|c| c.voice())
-                                .unwrap_or(&config.voice.base_voice)
-                                .to_string();
-                            elevenlabs_tts(&dialogue.text, voice, &config, &providers, &segment_path).await?
-                        }
+    futures::stream::iter(missing)
+        .map(|i| {
+            let dialogue = dialogues[i].clone();
+            let segment_path = segment_path(&root_path, i);
+            let config = config.clone();
+            let providers = providers.clone();
+
+            async move {
+                match engine {
+                    TtsEngine::Piper => piper_tts(&dialogue.text, &segment_path).await,
+                    TtsEngine::ElevenLabs => {
+                        // The speaker's own voice if the character file sets one.
+                        let voice = profile
+                            .character(&dialogue.character)
+                            .and_then(|c| c.voice())
+                            .unwrap_or(&config.voice.base_voice)
+                            .to_string();
+                        elevenlabs_tts(&dialogue.text, voice, &config, &providers, &segment_path).await
                     }
-                    Ok::<_, String>((i, segment_path))
                 }
-            })
-            .buffer_unordered(TTS_CONCURRENCY)
-            .try_collect()
-            .await?;
+            }
+        })
+        .buffer_unordered(TTS_CONCURRENCY)
+        .try_collect::<Vec<()>>()
+        .await?;
 
-    if audio_paths.is_empty() {
-        let silent_path = format!("{}/audio.part_0.wav", root_path);
-
-        let status = tokio::process::Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-f", "lavfi",
-                "-i", "anullsrc=r=22050:cl=mono",
-                "-t", "3",
-                "-acodec", "pcm_s16le",
-                &silent_path,
-            ])
-            .status()
-            .await
-            .map_err(|e| format!("Create silent audio failed: {e}"))?;
-
-        if !status.success() {
-            return Err("Failed to create silent audio".into());
-        }
-
-        audio_paths.push((0, silent_path));
-    }
-
-    audio_paths.sort_by_key(|(i, _)| *i);
-    
-    let first = hound::WavReader::open(&audio_paths[0].1)
-        .map_err(|e| e.to_string())?;
-
-    let spec = first.spec();
-
+    let paths: Vec<String> = (0..count).map(|i| segment_path(&root_path, i)).collect();
     let tmp_path = helper::part_path(&final_path);
-    let mut writer = hound::WavWriter::create(
-        &tmp_path,
-        spec,
-    )
-    .map_err(|e| e.to_string())?;
 
-    for (_, path) in &audio_paths {
-        let mut reader = hound::WavReader::open(path).map_err(|e| e.to_string())?;
-        if reader.spec() != spec {
-            return Err(format!("{} has a different WAV format than the first segment", path));
-        }
-
-        for sample in reader.samples::<i16>() {
-            writer
-                .write_sample(
-                    sample.map_err(|e| e.to_string())?
-                )
-                .map_err(|e| e.to_string())?;
-        }
-    }
-
-    writer.finalize()
-        .map_err(|e| e.to_string())?;
+    let concat_paths = paths.clone();
+    let concat_output = tmp_path.clone();
+    tokio::task::spawn_blocking(move || concat_wavs(&concat_paths, &concat_output))
+        .await
+        .map_err(|e| format!("Audio concat task failed: {e}"))??;
     helper::commit_part(&final_path).await?;
 
-    for (_, path) in &audio_paths {
+    for path in &paths {
         let _ = tokio::fs::remove_file(path).await;
     }
 
     Ok(())
-        
 }
 
 async fn get_audio_duration(path: &str) -> Result<f64, String> {
@@ -446,10 +396,14 @@ async fn get_audio_duration(path: &str) -> Result<f64, String> {
     Ok(duration)
 }
 async fn piper_tts(text: &str, segment_path: &str) -> Result<(), String> {
+    // Piper writes to a `.part` file that is moved into place after a clean exit,
+    // so a killed Piper never leaves a truncated segment.
+    let part = helper::part_path(segment_path);
     let mut child = tokio::process::Command::new(PIPER_BIN)
-        .args(["--model", PIPER_MODEL, "--output_file", segment_path])
+        .args(["--model", PIPER_MODEL, "--output_file", part.as_str()])
         .stdin(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("Piper spawn failed: {e}"))?;
 
@@ -468,7 +422,7 @@ async fn piper_tts(text: &str, segment_path: &str) -> Result<(), String> {
     if !output.status.success() {
         return Err(format!("Piper synthesis failed: {}", String::from_utf8_lossy(&output.stderr)));
     }
-    Ok(())
+    helper::commit_part(segment_path).await
 }
 
 async fn elevenlabs_tts(
@@ -491,7 +445,7 @@ async fn elevenlabs_tts(
     let guard = providers
         .acquire(&provider::Provider::ElevenLabs)
         .await
-        .ok_or_else(|| "ElevenLabs unavailable: Piper is not installed and no ELEVEN_LABS_KEY_n is set (or all keys are blocked)".to_string())?;
+        .ok_or_else(|| "ElevenLabs unavailable: Piper is not installed and no ELEVEN_LABS_KEY is set (or all keys are blocked)".to_string())?;
 
     let wav = guard
         .call(req)
@@ -512,23 +466,43 @@ async fn join_all_or_abort<T: 'static>(
     mut set: tokio::task::JoinSet<Result<T, String>>,
 ) -> Result<Vec<T>, String> {
     let mut results = Vec::new();
-    let mut first_error = None;
     while let Some(joined) = set.join_next().await {
         match joined {
             Ok(Ok(value)) => results.push(value),
-            Ok(Err(e)) => { first_error.get_or_insert(e); }
-            Err(e) => { first_error.get_or_insert(e.to_string()); }
+            Ok(Err(e)) => return Err(e),
+            Err(e) => return Err(format!("task failed: {}", e)),
         }
     }
-    match first_error {
-        Some(e) => Err(e),
-        None => Ok(results),
-    }
+    Ok(results)
 }
 
 /// Indices below `count` whose `audio.part_{i}.wav` does not exist yet.
-fn missing_segments(_root: &str, _count: usize) -> Vec<usize> {
-    Vec::new()
+fn missing_segments(root: &str, count: usize) -> Vec<usize> {
+    (0..count)
+        .filter(|i| !std::path::Path::new(&segment_path(root, *i)).exists())
+        .collect()
+}
+
+fn segment_path(root: &str, index: usize) -> String {
+    format!("{}/audio.part_{}.wav", root, index)
+}
+
+/// Concatenate WAV files (blocking I/O) into `output`. All must share one format.
+fn concat_wavs(paths: &[String], output: &str) -> Result<(), String> {
+    let first = paths.first().ok_or_else(|| "No audio segments".to_string())?;
+    let spec = hound::WavReader::open(first).map_err(|e| e.to_string())?.spec();
+    let mut writer = hound::WavWriter::create(output, spec).map_err(|e| e.to_string())?;
+
+    for path in paths {
+        let mut reader = hound::WavReader::open(path).map_err(|e| e.to_string())?;
+        if reader.spec() != spec {
+            return Err(format!("{} has a different WAV format than the first segment", path));
+        }
+        for sample in reader.samples::<i16>() {
+            writer.write_sample(sample.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        }
+    }
+    writer.finalize().map_err(|e| e.to_string())
 }
 
 /// Deterministic 32-bit seed from a string (FNV-1a), stable across runs and Rust versions.
