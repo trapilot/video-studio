@@ -150,7 +150,7 @@ impl CFWorkerClient {
                     _ => Err(
                         ProviderError::ClientResponse {
                             client: "CFWorker".to_string(),
-                            error: "Invalid reponse type".to_string(),
+                            error: "Invalid response type".to_string(),
                         }
                     )
                 }

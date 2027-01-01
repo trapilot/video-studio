@@ -23,7 +23,7 @@ impl Uploader for TiktokUploader {
 
     async fn upload(
         &self,
-        db: &Arc<DbManager>,
+        _db: &Arc<DbManager>,
         video_path: &str,
         title: &str,
         config: ChannelConfig
