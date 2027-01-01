@@ -5,7 +5,6 @@ use crate::AppState;
 use crate::agent::*;
 use crate::models::*;
 use crate::entities::*;
-use crate::provider;
 
 
 pub struct WriterAgent;
@@ -219,9 +218,9 @@ impl Agent for WriterAgent {
             )
         };
 
-        let resp = self.execute(&state, &system, &prompt)
+        let resp = super::llm::generate_json(state, &system, &prompt)
             .await
-            .map_err(|e| AgentError::Execute(e.to_string()))?;
+            .map_err(AgentError::Execute)?;
 
         let storyboard = Storyboard::from_llm_json(&resp)
             .map_err(AgentError::Decode)?;
@@ -237,40 +236,5 @@ impl Agent for WriterAgent {
             .map_err(|e| AgentError::Handoff(e.to_string()))?;
 
         Ok(())
-    }
-}
-
-impl WriterAgent {
-    async fn execute(
-        &self,
-        state: &Arc<AppState>,
-        system: &str,
-        prompt: &str,
-    ) -> Result<String, String> {
-        let provider = &provider::Provider::Gemini;
-        let guard = match state.services.providers.acquire(&provider).await {
-            Some(v) => v,
-            None => {
-                return Err(format!("{} unavailable: no usable GEMINI_KEY_n (or all keys blocked)", provider));
-            }
-        };
-
-        let req = provider::ProviderRequest::Script(provider::ScriptRequest {
-            system: system.to_string(),
-            prompt: prompt.to_string(),
-            json_mode: true,
-            temperature: None,
-            max_tokens: None,
-        });
-
-        let rsp = guard
-            .call(req)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        rsp
-            .into_text()
-            .map_err(|e| e.to_string())
-        
     }
 }

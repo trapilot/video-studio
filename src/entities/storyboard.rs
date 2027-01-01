@@ -141,6 +141,7 @@ pub struct Timeline {
 }
 
 #[derive(Debug, Serialize, Deserialize, Default, Clone)]
+#[serde(default)]
 pub struct Brief {
     pub topic: String,
     pub main_character: String,
@@ -151,7 +152,7 @@ pub struct Brief {
 impl Brief {
     /// Parse the Planner's answer; tolerates a Markdown fence and missing list fields.
     pub fn from_llm_json(text: &str) -> Result<Brief, String> {
-        serde_json::from_str(text).map_err(|e| format!("Brief is not valid JSON: {}", e))
+        serde_json::from_str(crate::helper::extract_json(text)).map_err(|e| format!("Brief is not valid JSON: {}", e))
     }
 }
 
@@ -234,7 +235,7 @@ impl Storyboard {
     /// - shots are renumbered 1..n (ids become folder names, so they must be unique).
     pub fn from_llm_json(text: &str) -> Result<Storyboard, String> {
         let mut value: serde_json::Value =
-            serde_json::from_str(text).map_err(|e| format!("Storyboard is not JSON: {}", e))?;
+            serde_json::from_str(crate::helper::extract_json(text)).map_err(|e| format!("Storyboard is not JSON: {}", e))?;
 
         if let Some(shots) = value.get_mut("shots").and_then(|s| s.as_array_mut()) {
             for shot in shots {

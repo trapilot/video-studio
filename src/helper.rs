@@ -25,7 +25,23 @@ pub fn build_http_client(timeout: Duration) -> reqwest::Client {
 /// The JSON object inside an LLM answer: drops a Markdown code fence and any
 /// prose around the outermost `{ ... }`. Returns the trimmed text when there is none.
 pub fn extract_json(text: &str) -> &str {
-    text.trim()
+    let mut text = text.trim();
+
+    if text.starts_with("```") {
+        // Drop the opening fence line (``` or ```json) and the closing fence.
+        text = text.split_once('\n').map(|(_, rest)| rest).unwrap_or("");
+        text = text.trim_end();
+        text = text.strip_suffix("```").unwrap_or(text).trim();
+    }
+
+    if !text.starts_with('{') {
+        if let (Some(start), Some(end)) = (text.find('{'), text.rfind('}')) {
+            if start < end {
+                return &text[start..=end];
+            }
+        }
+    }
+    text
 }
 
 /// Write a file atomically: write to `<path>.part`, then rename. A crash mid-write

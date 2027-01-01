@@ -5,7 +5,6 @@ use crate::AppState;
 use crate::agent::*;
 use crate::models::*;
 use crate::entities::*;
-use crate::provider;
 
 
 pub struct PlannerAgent;
@@ -97,14 +96,11 @@ impl Agent for PlannerAgent {
             profile.topic_brief,
         );
 
-        let resp = self
-            .execute(&state, &system, &prompt)
+        let resp = super::llm::generate_json(state, &system, &prompt)
             .await
-            .map_err(|e| AgentError::Execute(e.to_string()))?;
+            .map_err(AgentError::Execute)?;
 
-        let mut brief: Brief =
-            serde_json::from_str(&resp)
-            .map_err(|e| AgentError::Decode(e.to_string()))?;
+        let mut brief = Brief::from_llm_json(&resp).map_err(AgentError::Decode)?;
 
         validate_brief(profile, &mut brief)?;
         println!("🧠 [Planner] Topic will be \"{}\"", brief.topic);
@@ -127,40 +123,6 @@ impl Agent for PlannerAgent {
     }
 }
 
-impl PlannerAgent {
-    async fn execute(
-        &self,
-        state: &Arc<AppState>,
-        system: &str,
-        prompt: &str,
-    ) -> Result<String, String> {
-        let provider = &provider::Provider::Gemini;
-        let guard = match state.services.providers.acquire(&provider).await {
-            Some(v) => v,
-            None => {
-                return Err(format!("{} unavailable: no usable GEMINI_KEY_n (or all keys blocked)", provider));
-            }
-        };
-
-        let req = provider::ProviderRequest::Script(provider::ScriptRequest {
-            system: system.to_string(),
-            prompt: prompt.to_string(),
-            json_mode: true,
-            temperature: None,
-            max_tokens: None,
-        });
-
-        let rsp = guard
-            .call(req)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        rsp
-            .into_text()
-            .map_err(|e| e.to_string())
-        
-    }
-}
 /// Reject an unusable plan (so the job is retried) and canonicalize character names.
 fn validate_brief(profile: &StudioProfile, ctx: &mut Brief) -> Result<(), AgentError> {
     ctx.topic = ctx.topic.trim().to_string();
