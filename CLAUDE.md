@@ -76,6 +76,11 @@ Agents never call HTTP APIs directly. They use `state.services.providers.acquire
 - LLM-facing enums (`Motion`, `Transition`, `Position`) need an `ALL` entry, `strum` lowercase `Display`/`FromStr`, and serde lowercase. The Writer prompt is built from `ALL`.
 - Do not run real uploads or `cargo run` unless the user asks.
 
-## Skills
+## Coding agents (`.ai/`)
 
-Project skills in `.claude/skills/`: `planner-agent`, `writer-agent`, `builder-agent`, `renderer-agent`, `publisher-agent`, `add-profile`, `add-provider`, `debug-production`.
+`.ai/agents` and `.ai/skills` are imported into Multica. They define the agents that develop this repository and their skills. They are not the runtime pipeline agents (Planner, Writer, ...) in `src/agents/`.
+
+- `vs-architect` (default assignee): receives every task, investigates, writes the spec, assigns and reviews. Never edits production code.
+- `vs-coder`: implements the spec and reports evidence.
+- Flow: new task -> `vs-architect` (spec) -> `vs-coder` (implementation) -> `vs-architect` (review) -> done, or back to `vs-coder` with findings.
+- Skill: `vs-plan-task` (write the spec, split and assign the work), used by `vs-architect`. `vs-coder` has no skill yet and follows this file and `AGENTS.md`.

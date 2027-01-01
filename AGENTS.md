@@ -2,6 +2,8 @@
 
 ## Overview
 
+> This file describes the **pipeline agents** in `src/agents/`, which run when the studio produces videos. The **coding agents** that develop this repository (`vs-architect`, `vs-coder`) and their skills are defined in `.ai/` and are a different thing.
+
 Video Studio is a job-queue pipeline of single-purpose agents. It produces short vertical videos of any type and publishes them to YouTube Shorts. The kind of video is not hard-coded: it is defined by a **studio profile** (`src/entities/profile.rs`) that the Planner, Writer, Builder and Publisher read.
 
 Agents never call each other and share no in-memory state. Each agent reads one JSON payload from its job, does one piece of work and hands the result to the next agent by creating the next job (`db.handoff_job`). All state lives in PostgreSQL (`DATABASE_URL`).

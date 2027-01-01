@@ -265,7 +265,7 @@ How the producer behaves:
 
 **Several keys, same result.** Every request carries its full context, so it doesn't matter which key answers: Gemini calls are single-turn (the Planner gets topic history from the database, the Writer gets the story and cast in its prompt), Cloudflare image requests use a fixed seed per production (same prompt, same image on any account), and every ElevenLabs line uses the same voice id and settings. Keep custom ElevenLabs voices on every account whose key you add, or use premade voices.
 
-To add a provider, see `.claude/skills/add-provider/SKILL.md`.
+To add a provider, implement `ProviderClient` in `src/providers/`, add the `Provider` variant in `src/provider.rs`, register it in `AppState::build` (`src/main.rs`) and add its `KEY_n` variables to `.env.example`.
 
 ---
 
@@ -315,7 +315,8 @@ output/
 │   └── kids_edu/*.toml          # cast of the kids_edu profile
 ├── tools/                       # gitignored: Piper binary and voice model
 ├── output/                      # gitignored: generated videos
-├── .claude/skills/              # skills for coding agents
+├── .ai/agents/                  # coding agents that develop this repository
+├── .ai/skills/                  # skills of the coding agents
 └── src/
     ├── main.rs                  # AppState, provider/uploader registration, startup
     ├── studio.rs                  # Studio: scheduler + dispatch loop
