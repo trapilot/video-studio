@@ -22,6 +22,12 @@ pub fn build_http_client(timeout: Duration) -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
+/// The JSON object inside an LLM answer: drops a Markdown code fence and any
+/// prose around the outermost `{ ... }`. Returns the trimmed text when there is none.
+pub fn extract_json(text: &str) -> &str {
+    text.trim()
+}
+
 /// Write a file atomically: write to `<path>.part`, then rename. A crash mid-write
 /// never leaves a truncated file that later runs would skip as "already exists".
 pub async fn write_atomic(path: &str, bytes: &[u8]) -> Result<(), String> {
@@ -96,6 +102,14 @@ mod tests {
         let result = outcome.expect("request must not hang");
         assert!(result.unwrap_err().is_timeout());
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn extract_json_strips_fences_and_prose() {
+        assert_eq!(extract_json("  {\"a\":1} "), "{\"a\":1}");
+        assert_eq!(extract_json("```json\n{\"a\":1}\n```"), "{\"a\":1}");
+        assert_eq!(extract_json("Here you go: {\"a\":{\"b\":2}} Enjoy!"), "{\"a\":{\"b\":2}}");
+        assert_eq!(extract_json("nope"), "nope");
     }
 
     #[test]

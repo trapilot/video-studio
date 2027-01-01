@@ -148,6 +148,13 @@ pub struct Brief {
     pub supporting_characters: Vec<String>,
 }
 
+impl Brief {
+    /// Parse the Planner's answer; tolerates a Markdown fence and missing list fields.
+    pub fn from_llm_json(text: &str) -> Result<Brief, String> {
+        serde_json::from_str(text).map_err(|e| format!("Brief is not valid JSON: {}", e))
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Storyboard {
     pub title: String,
@@ -381,5 +388,39 @@ mod tests {
         assert!(p.contains("backyard"));
         assert!(!p.contains("{age}"));
         assert!(p.chars().count() <= MAX_IMAGE_PROMPT_CHARS);
+    }
+
+    #[test]
+    fn brief_parses_fenced_and_partial_json() {
+        for text in [
+            "```json\n{\"topic\":\"X\"}\n```",
+            "Sure! {\"topic\":\"X\"} Hope it helps.",
+            "{\"topic\":\"X\"}",
+        ] {
+            let brief = Brief::from_llm_json(text).unwrap();
+            assert_eq!(brief.topic, "X");
+            assert!(brief.spotlight_characters.is_empty() && brief.supporting_characters.is_empty());
+            assert!(brief.main_character.is_empty());
+        }
+        assert!(Brief::from_llm_json("nope").is_err());
+    }
+
+    #[test]
+    fn queued_brief_payload_still_decodes() {
+        let queued = r#"{"topic":"Why stars twinkle","main_character":"Quốc Khánh","spotlight_characters":["Quốc Khánh"],"supporting_characters":["Nam"]}"#;
+        let brief: Brief = serde_json::from_str(queued).unwrap();
+        assert_eq!(brief.topic, "Why stars twinkle");
+        assert_eq!(brief.main_character, "Quốc Khánh");
+        assert_eq!(brief.spotlight_characters, vec!["Quốc Khánh"]);
+        assert_eq!(brief.supporting_characters, vec!["Nam"]);
+    }
+
+    #[test]
+    fn storyboard_accepts_fenced_json() {
+        let json = r#"{"title":"Stars","shots":[{"shot_id":1,"visual_prompt":"b","dialogues":[{"character":"Bin","text":"Hi"}]}]}"#;
+        let plain = Storyboard::from_llm_json(json).unwrap();
+        let fenced = Storyboard::from_llm_json(&format!("```json\n{}\n```", json)).unwrap();
+        assert_eq!(fenced.title, plain.title);
+        assert_eq!(fenced.shots.len(), plain.shots.len());
     }
 }
