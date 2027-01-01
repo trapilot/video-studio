@@ -80,6 +80,11 @@ impl AgentPool {
         }
     }
 
+    /// True if a job can start right now.
+    pub fn has_capacity(&self) -> bool {
+        self.semaphore.available_permits() > 0
+    }
+
     pub fn try_spawn(
         &self,
         agent: Arc<dyn Agent>,

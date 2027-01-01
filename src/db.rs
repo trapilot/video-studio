@@ -51,6 +51,63 @@ async fn create_database(options: &PgConnectOptions) -> Result<(), sqlx::Error> 
     conn.close().await
 }
 
+async fn insert_job(
+    executor: impl sqlx::PgExecutor<'_>,
+    production_id: String,
+    parent: agent::AgentType,
+    agent: agent::AgentType,
+    payload: String,
+) -> Result<(), sqlx::Error> {
+    let now = chrono::Utc::now().timestamp();
+    let next_24h = now + 24 * 60 * 60;
+
+    sqlx::query(
+        r#"
+        INSERT INTO jobs (
+            id,
+            production_id,
+            parent,
+            agent,
+            version,
+            status,
+            payload,
+            threshold_at,
+            created_at,
+            updated_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        "#
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(production_id)
+    .bind(parent.to_string())
+    .bind(agent.to_string())
+    .bind(APP_VERSION)
+    .bind(JobStatus::Pending.to_string())
+    .bind(payload)
+    .bind(next_24h)
+    .bind(now)
+    .bind(now)
+    .execute(executor)
+    .await?;
+
+    Ok(())
+}
+
+async fn update_production_status(
+    executor: impl sqlx::PgExecutor<'_>,
+    production_id: &str,
+    status: ProductionStatus,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE productions SET status = $1, updated_at = $2 WHERE id = $3")
+        .bind(status.to_string())
+        .bind(chrono::Utc::now().timestamp())
+        .bind(production_id)
+        .execute(executor)
+        .await?;
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct DbManager {
     pub pool: PgPool,
@@ -152,43 +209,18 @@ impl DbManager {
         agent: agent::AgentType,
         payload: String,
     ) -> Result<(), sqlx::Error> {
-        let now = chrono::Utc::now().timestamp();
-        let next_24h = now + 24 * 60 * 60;
-
-        sqlx::query(
-            r#"
-            INSERT INTO jobs (
-                id,
-                production_id,
-                parent,
-                agent,
-                version,
-                status,
-                payload,
-                threshold_at,
-                created_at,
-                updated_at
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-            "#
-        )
-        .bind(uuid::Uuid::new_v4().to_string())
-        .bind(production_id)
-        .bind(parent.to_string())
-        .bind(agent.to_string())
-        .bind(APP_VERSION)
-        .bind(JobStatus::Pending.to_string())
-        .bind(payload)
-        .bind(next_24h)
-        .bind(now)
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
-
-        Ok(())
+        insert_job(&self.pool, production_id, parent, agent, payload).await
     }
 
-    pub async fn claim_job(&self, _agents: &[agent::AgentType]) -> Result<Option<Job>, sqlx::Error> {
+    /// Claim the oldest runnable job of one of `agents` (the agents whose pool
+    /// has a free slot), so a full pool never holds back other agents' jobs.
+    pub async fn claim_job(&self, agents: &[agent::AgentType]) -> Result<Option<Job>, sqlx::Error> {
+        if agents.is_empty() {
+            return Ok(None);
+        }
+        let names: Vec<String> = agents.iter().map(|a| a.to_string()).collect();
+        let now = chrono::Utc::now().timestamp();
+
         let job = sqlx::query_as::<_, Job>(
             r#"
             UPDATE jobs
@@ -198,6 +230,7 @@ impl DbManager {
                 FROM jobs
                 WHERE version = $3 AND status = $4 AND locked_at IS NULL
                   AND (run_after IS NULL OR run_after <= $5)
+                  AND agent = ANY($6)
                 ORDER BY created_at
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED
@@ -206,21 +239,18 @@ impl DbManager {
             "#
         )
         .bind(JobStatus::Processing.to_string())
-        .bind(chrono::Utc::now().timestamp())
+        .bind(now)
         .bind(APP_VERSION)
         .bind(JobStatus::Pending.to_string())
-        .bind(chrono::Utc::now().timestamp())
+        .bind(now)
+        .bind(names)
         .fetch_optional(&self.pool)
         .await?;
-
-        // match &job {
-        //     Some(j) => println!("Job: {}", j.production_id),
-        //     None => println!("No pending jobs found"),
-        // }
 
         Ok(job)
     }
 
+    #[cfg(test)]
     pub async fn complete_job(
         &self,
         job_id: &str,
@@ -245,7 +275,7 @@ impl DbManager {
 
     /// Put a failed job back in the queue, runnable again after an exponential
     /// backoff (1 min, 2 min, 4 min, ... capped at 1 h) so a failing provider
-    /// isn't hammered.
+    /// isn't hammered. A job that is no longer `processing` is left alone.
     pub async fn retry_job(
         &self,
         job_id: &str,
@@ -253,12 +283,12 @@ impl DbManager {
         error: String,
     ) -> Result<(), sqlx::Error> {
         let now = chrono::Utc::now().timestamp();
-        sqlx::query(
+        let result = sqlx::query(
             r#"
             UPDATE jobs
             SET status = $1, result = $2, updated_at = $3, locked_at = NULL,
                 retry_count = retry_count + 1, run_after = $4
-            WHERE id = $5
+            WHERE id = $5 AND status = $6
             "#,
         )
         .bind(JobStatus::Pending.to_string())
@@ -266,33 +296,47 @@ impl DbManager {
         .bind(now)
         .bind(now + retry_delay_secs(retry_count))
         .bind(job_id)
+        .bind(JobStatus::Processing.to_string())
         .execute(&self.pool)
         .await?;
 
+        if result.rows_affected() == 0 {
+            println!("⚠️  job {} already finished, retry ignored", job_id);
+        }
         Ok(())
     }
 
-    /// Give up on a job and mark its production failed.
+    /// Give up on a job and mark its production failed. A job that is no
+    /// longer `processing` is left alone.
     pub async fn fail_job(
         &self,
         job: &Job,
         error: String,
     ) -> Result<(), sqlx::Error> {
-        sqlx::query(
+        let mut tx = self.pool.begin().await?;
+
+        let result = sqlx::query(
             r#"
             UPDATE jobs
             SET status = $1, result = $2, updated_at = $3, locked_at = NULL
-            WHERE id = $4
+            WHERE id = $4 AND status = $5
             "#,
         )
         .bind(JobStatus::Failed.to_string())
         .bind(error)
         .bind(chrono::Utc::now().timestamp())
         .bind(&job.id)
-        .execute(&self.pool)
+        .bind(JobStatus::Processing.to_string())
+        .execute(&mut *tx)
         .await?;
 
-        self.set_production_status(&job.production_id, ProductionStatus::Failed).await
+        if result.rows_affected() == 0 {
+            println!("⚠️  job {} already finished, fail ignored", job.id);
+            return Ok(());
+        }
+
+        update_production_status(&mut *tx, &job.production_id, ProductionStatus::Failed).await?;
+        tx.commit().await
     }
 
     pub async fn set_production_status(
@@ -300,13 +344,7 @@ impl DbManager {
         production_id: &str,
         status: ProductionStatus,
     ) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE productions SET status = $1, updated_at = $2 WHERE id = $3")
-            .bind(status.to_string())
-            .bind(chrono::Utc::now().timestamp())
-            .bind(production_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        update_production_status(&self.pool, production_id, status).await
     }
 
     /// Unlock a claimed job that couldn't be started (agent pool full), without
@@ -332,49 +370,65 @@ impl DbManager {
         Ok(result.rows_affected())
     }
 
-    pub async fn revert_job(&self, job_id: &str) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query(
+    /// Complete `job` (only while it is `processing`) in transaction `tx`.
+    async fn complete_processing(
+        tx: &mut sqlx::PgConnection,
+        job: &Job,
+        result: String,
+    ) -> Result<(), String> {
+        let done = sqlx::query(
             r#"
             UPDATE jobs
-            SET status = $1, retry_count = 0, locked_at = NULL
-            WHERE id = $2
-            "#
+            SET status = $1, result = $2, updated_at = $3
+            WHERE id = $4 AND status = $5
+            "#,
         )
-        .bind(JobStatus::Pending.to_string())
-        .bind(job_id)
-        .execute(&self.pool)
-        .await?;
+        .bind(JobStatus::Completed.to_string())
+        .bind(result)
+        .bind(chrono::Utc::now().timestamp())
+        .bind(&job.id)
+        .bind(JobStatus::Processing.to_string())
+        .execute(tx)
+        .await
+        .map_err(|e| e.to_string())?;
 
-        // println!("Rollback: {}", result.rows_affected() == 1);
-        Ok(result.rows_affected() == 1)
-    }
-
-    pub async fn complete_production(&self, _job: &Job, _result: String) -> Result<(), String> {
+        if done.rows_affected() == 0 {
+            return Err(format!("job {} is no longer processing, handoff skipped", job.id));
+        }
         Ok(())
     }
 
+    /// Complete `job` and queue the next stage in one transaction: either both
+    /// happen or neither does, and a job is handed off at most once.
     pub async fn handoff_job(
         &self,
         job: &Job,
         agent: agent::AgentType,
         payload: String,
     ) -> Result<(), String> {
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+
+        Self::complete_processing(&mut tx, job, payload.clone()).await?;
+
         if job.agent != agent {
-            self.create_job(
-                job.production_id.clone(),
-                job.agent.clone(),
-                agent,
-                payload.clone(),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
+            insert_job(&mut *tx, job.production_id.clone(), job.agent.clone(), agent, payload)
+                .await
+                .map_err(|e| e.to_string())?;
         }
 
-        self.complete_job(&job.id, payload)
+        tx.commit().await.map_err(|e| e.to_string())
+    }
+
+    /// Last step of a production: complete the job and the production together.
+    pub async fn complete_production(&self, job: &Job, result: String) -> Result<(), String> {
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+
+        Self::complete_processing(&mut tx, job, result).await?;
+        update_production_status(&mut *tx, &job.production_id, ProductionStatus::Completed)
             .await
             .map_err(|e| e.to_string())?;
 
-        Ok(())
+        tx.commit().await.map_err(|e| e.to_string())
     }
 
     pub async fn create_production(

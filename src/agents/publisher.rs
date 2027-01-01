@@ -78,15 +78,10 @@ impl Agent for PublisherAgent {
             .map_err(|e| AgentError::Encode(e.to_string()))?;
 
         state.services.db
-            .handoff_job(job, AgentType::Cleaner, payload.clone())
+            .handoff_job(job, AgentType::Cleaner, payload)
             .await
             .map_err(|e| AgentError::Handoff(e.to_string()))?;
 
-        state.services.db
-            .complete_job(&job.id, payload)
-            .await
-            .map_err(|e| AgentError::Handoff(e.to_string()))?;
-        
         Ok(())
     }
 }

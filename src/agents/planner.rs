@@ -114,12 +114,12 @@ impl Agent for PlannerAgent {
                 .map_err(|e| AgentError::Encode(e.to_string()))?;
 
         state.services.db
-            .handoff_job(job, AgentType::Writer, payload)
+            .save_topic(&job.production_id, brief.topic.clone())
             .await
             .map_err(|e| AgentError::Handoff(e.to_string()))?;
 
         state.services.db
-            .save_topic(&job.production_id, brief.topic.clone())
+            .handoff_job(job, AgentType::Writer, payload)
             .await
             .map_err(|e| AgentError::Handoff(e.to_string()))?;
 
