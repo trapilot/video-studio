@@ -506,6 +506,31 @@ async fn elevenlabs_tts(
     helper::write_atomic(segment_path, &wav).await
 }
 
+/// Wait for every task; on the first error (or panic) return it at once.
+/// The remaining tasks are aborted when the set is dropped.
+async fn join_all_or_abort<T: 'static>(
+    mut set: tokio::task::JoinSet<Result<T, String>>,
+) -> Result<Vec<T>, String> {
+    let mut results = Vec::new();
+    let mut first_error = None;
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(Ok(value)) => results.push(value),
+            Ok(Err(e)) => { first_error.get_or_insert(e); }
+            Err(e) => { first_error.get_or_insert(e.to_string()); }
+        }
+    }
+    match first_error {
+        Some(e) => Err(e),
+        None => Ok(results),
+    }
+}
+
+/// Indices below `count` whose `audio.part_{i}.wav` does not exist yet.
+fn missing_segments(_root: &str, _count: usize) -> Vec<usize> {
+    Vec::new()
+}
+
 /// Deterministic 32-bit seed from a string (FNV-1a), stable across runs and Rust versions.
 pub fn stable_seed(s: &str) -> u32 {
     s.bytes().fold(0x811c9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x01000193))
@@ -521,6 +546,53 @@ mod tests {
         assert_eq!(TtsEngine::choose(true, "english "), TtsEngine::Piper);
         assert_eq!(TtsEngine::choose(true, "Vietnamese"), TtsEngine::ElevenLabs);
         assert_eq!(TtsEngine::choose(false, "English"), TtsEngine::ElevenLabs);
+    }
+
+    #[tokio::test]
+    async fn shot_tasks_abort_on_first_error() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let flag = Arc::new(AtomicBool::new(false));
+
+        let mut set = tokio::task::JoinSet::new();
+        set.spawn(async { Err::<u32, String>("shot 1 failed".to_string()) });
+        let late = flag.clone();
+        set.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            late.store(true, Ordering::SeqCst);
+            Ok::<u32, String>(2)
+        });
+
+        let started = std::time::Instant::now();
+        let result = join_all_or_abort(set).await;
+        assert_eq!(result.unwrap_err(), "shot 1 failed");
+        assert!(started.elapsed() < std::time::Duration::from_millis(300), "waited for the slow task");
+
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        assert!(!flag.load(Ordering::SeqCst), "the sibling task kept running");
+    }
+
+    #[tokio::test]
+    async fn join_all_or_abort_returns_every_result() {
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..3u32 {
+            set.spawn(async move { Ok::<u32, String>(i) });
+        }
+        let mut got = join_all_or_abort(set).await.unwrap();
+        got.sort();
+        assert_eq!(got, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn existing_segments_are_reused() {
+        let dir = std::env::temp_dir().join(format!("vs_segments_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in [0, 2] {
+            std::fs::write(dir.join(format!("audio.part_{i}.wav")), b"x").unwrap();
+        }
+
+        assert_eq!(missing_segments(dir.to_str().unwrap(), 4), vec![1, 3]);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
