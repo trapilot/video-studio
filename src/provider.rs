@@ -141,6 +141,16 @@ pub struct ApiCredential {
     pub account_id: Option<String>,
 }
 
+/// Credentials for `prefix`, in this order: `{P}_KEY` (+ `{P}_ACCOUNT`), then
+/// `{P}_KEY_<n>` (+ `{P}_ACCOUNT_<n>`) by ascending number. Gaps are allowed.
+pub fn credentials_from_vars(
+    _prefix: &str,
+    _vars: &HashMap<String, String>,
+    _requires_account: bool,
+) -> Vec<ApiCredential> {
+    Vec::new()
+}
+
 #[derive(Debug)]
 pub struct ApiKeyState {
     pub credential: ApiCredential,
@@ -993,5 +1003,79 @@ mod tests {
         }
 
         assert!(manager.acquire(&Provider::Gemini).await.is_none(), "circuit should be open after 5 failures");
+    }
+
+    fn vars(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    fn pairs(creds: Vec<ApiCredential>) -> Vec<(String, Option<String>)> {
+        creds.into_iter().map(|c| (c.api_key, c.account_id)).collect()
+    }
+
+    #[test]
+    fn credentials_single_unsuffixed_key() {
+        let got = credentials_from_vars("P", &vars(&[("P_KEY", "a")]), false);
+        assert_eq!(pairs(got), vec![("a".to_string(), None)]);
+    }
+
+    #[test]
+    fn credentials_unsuffixed_then_numbered_with_gaps() {
+        let got = credentials_from_vars(
+            "P",
+            &vars(&[("P_KEY", "a"), ("P_KEY_10", "d"), ("P_KEY_2", "c"), ("P_KEY_1", "b")]),
+            false,
+        );
+        let keys: Vec<String> = got.into_iter().map(|c| c.api_key).collect();
+        assert_eq!(keys, ["a", "b", "c", "d"]);
+
+        let got = credentials_from_vars("P", &vars(&[("P_KEY_3", "x")]), false);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].api_key, "x");
+    }
+
+    #[test]
+    fn credentials_skip_empty_duplicate_and_unpaired() {
+        let got = credentials_from_vars(
+            "P",
+            &vars(&[
+                ("P_KEY", "a"), ("P_ACCOUNT", "x"),
+                ("P_KEY_1", "a"), ("P_ACCOUNT_1", "x"),
+                ("P_KEY_2", ""),
+                ("P_KEY_3", "b"),
+                ("P_KEY_4", "c"), ("P_ACCOUNT_4", "y"),
+            ]),
+            true,
+        );
+        assert_eq!(
+            pairs(got),
+            vec![("a".to_string(), Some("x".to_string())), ("c".to_string(), Some("y".to_string()))]
+        );
+    }
+
+    #[test]
+    fn credentials_ignore_other_names() {
+        let got = credentials_from_vars(
+            "P",
+            &vars(&[("P_KEYS", "a"), ("P_KEY_X", "b"), ("P_KEY_", "c"), ("OTHER_KEY", "d")]),
+            false,
+        );
+        assert!(got.is_empty());
+    }
+
+    #[test]
+    fn env_example_lists_one_key_per_provider() {
+        let text = include_str!("../.env.example");
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        for name in ["GEMINI_KEY=", "ELEVEN_LABS_KEY=", "CF_WORKER_KEY=", "CF_WORKER_ACCOUNT="] {
+            assert!(lines.contains(&name), "{name} missing from .env.example");
+        }
+        for line in lines.iter().filter(|l| !l.starts_with('#')) {
+            let name = line.split('=').next().unwrap_or("");
+            let numbered = ["_KEY_", "_ACCOUNT_"].iter().any(|m| {
+                name.rsplit_once(m).is_some_and(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+            });
+            assert!(!numbered, "numbered key in .env.example: {name}");
+        }
     }
 }
