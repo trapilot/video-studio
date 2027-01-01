@@ -171,8 +171,8 @@ Run it with `STUDIO_PROFILE=product_promo cargo run`.
 - **FFmpeg and ffprobe** on `PATH`.
 - **PostgreSQL** (tested with 16), a running server. The studio creates its database on first start if the role has `CREATEDB`; otherwise run `createdb video_studio` once.
 - **Speech engine**, one of:
-  - **Piper** (optional, free, local). Install it in `tools/`; if it is present the Builder uses it. Otherwise set `ELEVEN_LABS_KEY_1` and the Builder falls back to ElevenLabs.
-  - **ElevenLabs** (paid/quota-limited): set `ELEVEN_LABS_KEY_1` (and more keys if you have them).
+  - **Piper** (optional, free, local). Install it in `tools/`; if it is present the Builder uses it. Otherwise set `ELEVEN_LABS_KEY` and the Builder falls back to ElevenLabs.
+  - **ElevenLabs** (paid/quota-limited): set `ELEVEN_LABS_KEY` (and `ELEVEN_LABS_KEY_1`, `_2`, ... if you have more keys).
 
   The `tools/` folder is gitignored (everything except its `.gitignore`), so to use Piper every checkout must provide:
   - the Piper binary at `./tools/piper/piper`: download a Piper release for your platform from the Piper project's releases and extract it so the executable is `tools/piper/piper`;
@@ -205,9 +205,9 @@ On the first run, if no YouTube token is stored in the database, the studio star
 | `STUDIO_DATA_DIR` | `entities::character::init` | Folder that holds `characters/<profile_id>/*.toml`. Default `./data`. |
 | `GEMINI_FALLBACK_MODEL` | Gemini provider | Optional. Model tried when the main model answers "high demand" / 503 UNAVAILABLE. |
 | `GEMINI_MODEL` | Gemini provider | Model for every Gemini key. Default `gemini-3.8-flash`. Change it when Google retires a model (error `NOT_FOUND ... no longer available`). |
-| `GEMINI_KEY_1`, `GEMINI_KEY_2`, ... | Gemini provider | Script LLM keys. Numbered from 1 with no gaps: loading stops at the first missing number. Empty values (`KEY_2=`) are skipped with a warning, so placeholders are harmless. |
-| `CF_WORKER_KEY_n` and `CF_WORKER_ACCOUNT_n` | Cloudflare provider | An **API Token** with the *Workers AI* permission (not the 32-character Global API Key, which Workers AI rejects as unauthorized) and that account's 32-character account id. A key without an account id is skipped at startup. |
-| `ELEVEN_LABS_KEY_n` | ElevenLabs provider | Speech fallback used by the Builder when Piper is not installed. |
+| `GEMINI_KEY` | Gemini provider | Script LLM key. For more keys add `GEMINI_KEY_1`, `GEMINI_KEY_2`, ...: the code reads `GEMINI_KEY` first, then the numbered keys in ascending order (gaps are fine). Repeated values load once, and empty values (`KEY_2=`) are skipped with a warning, so placeholders are harmless. |
+| `CF_WORKER_KEY` and `CF_WORKER_ACCOUNT` | Cloudflare provider | An **API Token** with the *Workers AI* permission (not the 32-character Global API Key, which Workers AI rejects as unauthorized) and that account's 32-character account id. More accounts: `CF_WORKER_KEY_n` with `CF_WORKER_ACCOUNT_n`. A key without its own account id is skipped at startup. |
+| `ELEVEN_LABS_KEY` | ElevenLabs provider | Speech fallback used by the Builder when Piper is not installed. More keys: `ELEVEN_LABS_KEY_n`. |
 | `YOUTUBE_CLIENT_ID`, `YOUTUBE_CLIENT_SECRET` | `oauth.rs` | Google OAuth client, used on the first run to authorize and later to refresh tokens. |
 | `YOUTUBE_REFRESH_TOKEN` | `oauth.rs` | Optional. If set and no login is stored, it is saved as the YouTube login, so the browser flow is skipped (handy on headless machines). Needs the client id and secret. |
 | `TIKTOK_ACCESS_TOKEN` | TikTok uploader | Only read if the TikTok uploader is registered (it is not). |
@@ -243,28 +243,30 @@ Provider calls go through `ProviderManager` (`src/provider.rs`). Agents ask it f
 
 | Provider | Purpose | Used by | Model / endpoint | Keys |
 |---|---|---|---|---|
-| `Gemini` | Script LLM, JSON mode | Planner, Writer | `gemini-3.8-flash` (override with `GEMINI_MODEL`), key sent in the `x-goog-api-key` header | `GEMINI_KEY_n`, concurrency 2 |
-| `CFWorker` | Image generation | Builder | Cloudflare Workers AI `@cf/black-forest-labs/flux-1-schnell` | `CF_WORKER_KEY_n` + `CF_WORKER_ACCOUNT_n`, concurrency 10, 100000 requests per key per day |
-| `ElevenLabs` | Text to speech (fallback) | Builder, only when Piper is missing | `eleven_multilingual_v2`, 22.05 kHz 16-bit mono PCM wrapped as WAV | `ELEVEN_LABS_KEY_n`, concurrency 2 |
+| `Gemini` | Script LLM, JSON mode | Planner, Writer | `gemini-3.8-flash` (override with `GEMINI_MODEL`), key sent in the `x-goog-api-key` header | `GEMINI_KEY`, `GEMINI_KEY_n`, concurrency 2 |
+| `CFWorker` | Image generation | Builder | Cloudflare Workers AI `@cf/black-forest-labs/flux-1-schnell` | `CF_WORKER_KEY` + `CF_WORKER_ACCOUNT` (or `_n`), concurrency 10, 100000 requests per key per day |
+| `ElevenLabs` | Text to speech (fallback) | Builder, only when Piper is missing | `eleven_multilingual_v2`, 22.05 kHz 16-bit mono PCM wrapped as WAV | `ELEVEN_LABS_KEY` (or `_n`), concurrency 2 |
 
 Speech engine choice happens at runtime in the Builder (`src/agents/builder.rs`): if both `./tools/piper/piper` and `./tools/models/en_US-lessac-medium.onnx` exist **and** the profile's language is English, it runs Piper locally; otherwise it logs why and uses ElevenLabs through the provider manager. Both engines produce the same WAV format, so segments concatenate either way. In ElevenLabs mode each line uses the speaker's `voice_id` (matched by name or nickname in the production's profile), otherwise `config.voice.base_voice`.
 
 How the producer behaves:
 
-- Keys are loaded from the environment at startup (`PREFIX_KEY_1`, `PREFIX_KEY_2`, ...) and used round-robin.
+- Keys are loaded from the environment at startup (`PREFIX_KEY`, then `PREFIX_KEY_1`, `PREFIX_KEY_2`, ... in numeric order, gaps allowed) and used round-robin. A key is identified by its position, so two entries with the same value never share a block.
 - A key has an in-memory daily counter and an optional daily limit.
 - A quota response (`RequestExceeded`) blocks that key for the provider's `retry_after` (5 s) and the call moves on to the next key.
 - An invalid or revoked key (`RequestUnauthorized`) is disabled until tomorrow and the call moves on, so one bad key never fails a job.
 - When every key is disabled or over its limit for more than a minute, `acquire` returns `None` and the job fails with a clear message; the queue retries it later.
 - A temporary service failure (`Unavailable`: HTTP 500/502/503/504, Gemini "UNAVAILABLE" / "high demand") is the same on every key, so keys are not blocked: the same request is retried after 2 s, 4 s and 8 s (and Gemini tries `GEMINI_FALLBACK_MODEL` if set). If it still fails, the job fails and the queue retries it later with its own backoff.
 - An account-specific refusal (`KeyRejected`, e.g. an ElevenLabs `voice_not_found` for a voice that lives on another account) skips that key for an hour and tries the next one.
-- Other errors count as failures for a circuit breaker: 5 failures in a row open it for 60 seconds, during which `acquire` returns `None` (the job fails and is retried with backoff). Any successful call closes it.
-- `acquire` waits while the provider is at its concurrency limit or every key is blocked or over its limit.
+- Only provider failures (`ClientResponse`, `Unavailable` after its retries, `InvalidResponse`, `UnexpectedResponse`) count for a circuit breaker: 5 in a row open it for 60 seconds, during which `acquire` returns `None` (the job fails and is retried with backoff). Request errors (HTTP 4xx, a rejected prompt) do not count. Any successful call closes it.
+- Concurrency is a semaphore with one permit per slot: `acquire` waits for a permit, and the slot is free again the moment the guard is dropped. While every key is blocked for less than a minute `acquire` waits without holding a slot.
+- Error answers are classified only on non-2xx responses: a successful answer is never searched for words like "quota" or "overloaded".
+- Every HTTP call goes through `helper::http_client()` (10 s connect timeout, 180 s per request; the YouTube upload allows 900 s, the OAuth token requests 30 s).
 - Error messages strip URLs, and logs print the key number, never the key.
 
 **Several keys, same result.** Every request carries its full context, so it doesn't matter which key answers: Gemini calls are single-turn (the Planner gets topic history from the database, the Writer gets the story and cast in its prompt), Cloudflare image requests use a fixed seed per production (same prompt, same image on any account), and every ElevenLabs line uses the same voice id and settings. Keep custom ElevenLabs voices on every account whose key you add, or use premade voices.
 
-To add a provider, implement `ProviderClient` in `src/providers/`, add the `Provider` variant in `src/provider.rs`, register it in `AppState::build` (`src/main.rs`) and add its `KEY_n` variables to `.env.example`.
+To add a provider, implement `ProviderClient` in `src/providers/`, add the `Provider` variant in `src/provider.rs`, register it in `AppState::build` (`src/main.rs`) and add its `KEY` variable to `.env.example`.
 
 ---
 
@@ -293,8 +295,12 @@ output/
 - **Retries with backoff.** When an agent returns an error, `AgentPool` calls `db.retry_job`: the job goes back to `pending` with `retry_count + 1` and `jobs.run_after` set 60 s, 120 s, 240 s ... later (doubling, capped at 1 hour, `db::retry_delay_secs`). `claim_job` ignores jobs whose `run_after` is in the future.
 - **Giving up.** `max_retry` (3) is the total number of attempts (`agent::should_retry`). After the third failed attempt `db.fail_job` marks the job and its production `failed`.
 - **Crash recovery.** At startup `recover_interrupted_jobs` puts every job left in `processing` back to `pending`, so a crash never blocks the queue (a stuck Planner job would block new productions).
-- **Pool full.** A job claimed while its agent pool is full is released with `release_job`, which keeps its retry count.
-- **Completion.** A production becomes `completed` in the Cleaner, `failed` in `fail_job`.
+- **Pool full.** The dispatch loop claims only jobs of agents with a free slot (`claim_job(&free)`), so the single Builder slot never blocks other agents. A job that still cannot start is released with `release_job`, which keeps its retry count.
+- **Atomic handoff.** `handoff_job` completes the job and creates the next one in one transaction, only while the job is `processing`. `retry_job` and `fail_job` ignore a job that already finished, so a late error never reruns a finished stage.
+- **Completion.** A production becomes `completed` in the Cleaner (`complete_production`, one transaction), `failed` in `fail_job`.
+- **Upload ledger.** The `uploads` table has one row per production and channel. A channel is uploaded at most once: after a published upload a retry does nothing; after an upload with an unknown result (timeout, connection lost after sending) the retry fails with "may have been published" instead of uploading again. Check the channel, then delete the row (`DELETE FROM uploads WHERE production_id = '...' AND channel = 'youtube'`) and requeue to upload again. The YouTube video id is kept in `uploads.external_id`.
+- **HTTP timeouts.** All HTTP calls share `helper::http_client()` (10 s connect, 180 s per request; YouTube upload 900 s, OAuth token requests 30 s), so a stalled connection cannot hold a pool slot forever.
+- **Lenient LLM JSON.** The Planner and Writer accept JSON inside a Markdown fence or with text around it (`helper::extract_json`).
 - **Atomic files.** Images, audio, clips and videos are written to `<path>.part` and renamed, so a crash never leaves a truncated file that a later run would skip.
 - **Idempotent skips.** The Builder skips shots whose `image.png` or `audio.wav` exists, the Renderer skips existing `shot_N/video.mp4` and an existing `final_video.mp4`. Delete a file to force regeneration.
 - **Bad provider output.** The Builder rejects image responses that are not PNG, JPEG or WebP, and the storyboard parser falls back instead of failing on unknown motion, transition or position names.

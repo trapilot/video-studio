@@ -56,9 +56,6 @@ impl ProviderClient for ElevenLabsClient {
 
     fn config(&self) -> ProviderConfig {
         ProviderConfig {
-            reset_daily: false,
-            reset_monthly: true,
-            reset_time: None,
             daily_limit: None,
             retry_after: 5,
         }
@@ -96,10 +93,10 @@ impl ElevenLabsClient {
 
         let url = format!(
             "https://api.elevenlabs.io/v1/text-to-speech/{}?output_format={}",
-            voice_id, output_format
+            urlencoding::encode(voice_id), output_format
         );
 
-        let res = reqwest::Client::new()
+        let res = crate::helper::http_client()
             .post(url)
             .header("xi-api-key", &credential.api_key)
             .header("Accept", accept)

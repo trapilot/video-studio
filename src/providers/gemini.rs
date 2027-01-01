@@ -67,9 +67,6 @@ impl ProviderClient for GeminiClient {
 
     fn config(&self) -> ProviderConfig {
         ProviderConfig {
-            reset_daily: true,
-            reset_monthly: false,
-            reset_time: Some(60),
             daily_limit: None,
             retry_after: 5,
         }
@@ -142,7 +139,7 @@ impl GeminiClient {
                 serde_json::json!("application/json");
         }
 
-        let res = reqwest::Client::new()
+        let res = crate::helper::http_client()
             .post(url)
             .header("x-goog-api-key", &credential.api_key)
             .json(&payload)

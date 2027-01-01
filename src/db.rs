@@ -51,6 +51,74 @@ async fn create_database(options: &PgConnectOptions) -> Result<(), sqlx::Error> 
     conn.close().await
 }
 
+/// What `begin_upload` found for a production and channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UploadClaim {
+    /// No earlier attempt: this caller owns the upload.
+    Fresh,
+    /// Already published; the id if the channel returned one.
+    Uploaded(Option<String>),
+    /// An earlier attempt may have published the video.
+    Unknown,
+}
+
+async fn insert_job(
+    executor: impl sqlx::PgExecutor<'_>,
+    production_id: String,
+    parent: agent::AgentType,
+    agent: agent::AgentType,
+    payload: String,
+) -> Result<(), sqlx::Error> {
+    let now = chrono::Utc::now().timestamp();
+    let next_24h = now + 24 * 60 * 60;
+
+    sqlx::query(
+        r#"
+        INSERT INTO jobs (
+            id,
+            production_id,
+            parent,
+            agent,
+            version,
+            status,
+            payload,
+            threshold_at,
+            created_at,
+            updated_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        "#
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(production_id)
+    .bind(parent.to_string())
+    .bind(agent.to_string())
+    .bind(APP_VERSION)
+    .bind(JobStatus::Pending.to_string())
+    .bind(payload)
+    .bind(next_24h)
+    .bind(now)
+    .bind(now)
+    .execute(executor)
+    .await?;
+
+    Ok(())
+}
+
+async fn update_production_status(
+    executor: impl sqlx::PgExecutor<'_>,
+    production_id: &str,
+    status: ProductionStatus,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE productions SET status = $1, updated_at = $2 WHERE id = $3")
+        .bind(status.to_string())
+        .bind(chrono::Utc::now().timestamp())
+        .bind(production_id)
+        .execute(executor)
+        .await?;
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct DbManager {
     pub pool: PgPool,
@@ -152,43 +220,18 @@ impl DbManager {
         agent: agent::AgentType,
         payload: String,
     ) -> Result<(), sqlx::Error> {
-        let now = chrono::Utc::now().timestamp();
-        let next_24h = now + 24 * 60 * 60;
-
-        sqlx::query(
-            r#"
-            INSERT INTO jobs (
-                id,
-                production_id,
-                parent,
-                agent,
-                version,
-                status,
-                payload,
-                threshold_at,
-                created_at,
-                updated_at
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-            "#
-        )
-        .bind(uuid::Uuid::new_v4().to_string())
-        .bind(production_id)
-        .bind(parent.to_string())
-        .bind(agent.to_string())
-        .bind(APP_VERSION)
-        .bind(JobStatus::Pending.to_string())
-        .bind(payload)
-        .bind(next_24h)
-        .bind(now)
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
-
-        Ok(())
+        insert_job(&self.pool, production_id, parent, agent, payload).await
     }
 
-    pub async fn claim_job(&self) -> Result<Option<Job>, sqlx::Error> {
+    /// Claim the oldest runnable job of one of `agents` (the agents whose pool
+    /// has a free slot), so a full pool never holds back other agents' jobs.
+    pub async fn claim_job(&self, agents: &[agent::AgentType]) -> Result<Option<Job>, sqlx::Error> {
+        if agents.is_empty() {
+            return Ok(None);
+        }
+        let names: Vec<String> = agents.iter().map(|a| a.to_string()).collect();
+        let now = chrono::Utc::now().timestamp();
+
         let job = sqlx::query_as::<_, Job>(
             r#"
             UPDATE jobs
@@ -198,6 +241,7 @@ impl DbManager {
                 FROM jobs
                 WHERE version = $3 AND status = $4 AND locked_at IS NULL
                   AND (run_after IS NULL OR run_after <= $5)
+                  AND agent = ANY($6)
                 ORDER BY created_at
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED
@@ -206,21 +250,18 @@ impl DbManager {
             "#
         )
         .bind(JobStatus::Processing.to_string())
-        .bind(chrono::Utc::now().timestamp())
+        .bind(now)
         .bind(APP_VERSION)
         .bind(JobStatus::Pending.to_string())
-        .bind(chrono::Utc::now().timestamp())
+        .bind(now)
+        .bind(names)
         .fetch_optional(&self.pool)
         .await?;
-
-        // match &job {
-        //     Some(j) => println!("Job: {}", j.production_id),
-        //     None => println!("No pending jobs found"),
-        // }
 
         Ok(job)
     }
 
+    #[cfg(test)]
     pub async fn complete_job(
         &self,
         job_id: &str,
@@ -245,7 +286,7 @@ impl DbManager {
 
     /// Put a failed job back in the queue, runnable again after an exponential
     /// backoff (1 min, 2 min, 4 min, ... capped at 1 h) so a failing provider
-    /// isn't hammered.
+    /// isn't hammered. A job that is no longer `processing` is left alone.
     pub async fn retry_job(
         &self,
         job_id: &str,
@@ -253,12 +294,12 @@ impl DbManager {
         error: String,
     ) -> Result<(), sqlx::Error> {
         let now = chrono::Utc::now().timestamp();
-        sqlx::query(
+        let result = sqlx::query(
             r#"
             UPDATE jobs
             SET status = $1, result = $2, updated_at = $3, locked_at = NULL,
                 retry_count = retry_count + 1, run_after = $4
-            WHERE id = $5
+            WHERE id = $5 AND status = $6
             "#,
         )
         .bind(JobStatus::Pending.to_string())
@@ -266,33 +307,47 @@ impl DbManager {
         .bind(now)
         .bind(now + retry_delay_secs(retry_count))
         .bind(job_id)
+        .bind(JobStatus::Processing.to_string())
         .execute(&self.pool)
         .await?;
 
+        if result.rows_affected() == 0 {
+            println!("⚠️  job {} already finished, retry ignored", job_id);
+        }
         Ok(())
     }
 
-    /// Give up on a job and mark its production failed.
+    /// Give up on a job and mark its production failed. A job that is no
+    /// longer `processing` is left alone.
     pub async fn fail_job(
         &self,
         job: &Job,
         error: String,
     ) -> Result<(), sqlx::Error> {
-        sqlx::query(
+        let mut tx = self.pool.begin().await?;
+
+        let result = sqlx::query(
             r#"
             UPDATE jobs
             SET status = $1, result = $2, updated_at = $3, locked_at = NULL
-            WHERE id = $4
+            WHERE id = $4 AND status = $5
             "#,
         )
         .bind(JobStatus::Failed.to_string())
         .bind(error)
         .bind(chrono::Utc::now().timestamp())
         .bind(&job.id)
-        .execute(&self.pool)
+        .bind(JobStatus::Processing.to_string())
+        .execute(&mut *tx)
         .await?;
 
-        self.set_production_status(&job.production_id, ProductionStatus::Failed).await
+        if result.rows_affected() == 0 {
+            println!("⚠️  job {} already finished, fail ignored", job.id);
+            return Ok(());
+        }
+
+        update_production_status(&mut *tx, &job.production_id, ProductionStatus::Failed).await?;
+        tx.commit().await
     }
 
     pub async fn set_production_status(
@@ -300,13 +355,7 @@ impl DbManager {
         production_id: &str,
         status: ProductionStatus,
     ) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE productions SET status = $1, updated_at = $2 WHERE id = $3")
-            .bind(status.to_string())
-            .bind(chrono::Utc::now().timestamp())
-            .bind(production_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        update_production_status(&self.pool, production_id, status).await
     }
 
     /// Unlock a claimed job that couldn't be started (agent pool full), without
@@ -332,45 +381,147 @@ impl DbManager {
         Ok(result.rows_affected())
     }
 
-    pub async fn revert_job(&self, job_id: &str) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query(
-            r#"
-            UPDATE jobs
-            SET status = $1, retry_count = 0, locked_at = NULL
-            WHERE id = $2
-            "#
-        )
-        .bind(JobStatus::Pending.to_string())
-        .bind(job_id)
-        .execute(&self.pool)
-        .await?;
+    /// Claim the right to upload `production_id` to `channel`. The primary key of
+    /// `uploads` makes concurrent callers safe: exactly one gets `Fresh`.
+    pub async fn begin_upload(&self, production_id: &str, channel: &str) -> Result<UploadClaim, sqlx::Error> {
+        let now = chrono::Utc::now().timestamp();
 
-        // println!("Rollback: {}", result.rows_affected() == 1);
-        Ok(result.rows_affected() == 1)
+        // The row can vanish between the insert and the read (`abandon_upload` of a
+        // concurrent attempt), so look twice before giving up.
+        for _ in 0..3 {
+            let inserted = sqlx::query(
+                r#"
+                INSERT INTO uploads (production_id, channel, status, created_at, updated_at)
+                VALUES ($1, $2, 'started', $3, $3)
+                ON CONFLICT (production_id, channel) DO NOTHING
+                "#,
+            )
+            .bind(production_id)
+            .bind(channel)
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
+
+            if inserted.rows_affected() == 1 {
+                return Ok(UploadClaim::Fresh);
+            }
+
+            let row: Option<(String, Option<String>)> = sqlx::query_as(
+                "SELECT status, external_id FROM uploads WHERE production_id = $1 AND channel = $2",
+            )
+            .bind(production_id)
+            .bind(channel)
+            .fetch_optional(&self.pool)
+            .await?;
+
+            match row {
+                Some((status, external_id)) if status == "uploaded" => return Ok(UploadClaim::Uploaded(external_id)),
+                Some(_) => return Ok(UploadClaim::Unknown),
+                None => continue,
+            }
+        }
+        Ok(UploadClaim::Unknown)
     }
 
+    /// Record that the channel stored the video, with its id if it returned one.
+    pub async fn finish_upload(&self, production_id: &str, channel: &str, external_id: Option<&str>) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            r#"
+            UPDATE uploads
+            SET status = 'uploaded', external_id = $3, error = NULL, updated_at = $4
+            WHERE production_id = $1 AND channel = $2
+            "#,
+        )
+        .bind(production_id)
+        .bind(channel)
+        .bind(external_id)
+        .bind(chrono::Utc::now().timestamp())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Only for attempts that certainly did not publish: deletes a `started` row.
+    pub async fn abandon_upload(&self, production_id: &str, channel: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM uploads WHERE production_id = $1 AND channel = $2 AND status = 'started'")
+            .bind(production_id)
+            .bind(channel)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Keeps the `started` row and stores why the outcome is unknown.
+    pub async fn mark_upload_unknown(&self, production_id: &str, channel: &str, error: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE uploads SET error = $3, updated_at = $4 WHERE production_id = $1 AND channel = $2")
+            .bind(production_id)
+            .bind(channel)
+            .bind(error)
+            .bind(chrono::Utc::now().timestamp())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Complete `job` (only while it is `processing`) in transaction `tx`.
+    async fn complete_processing(
+        tx: &mut sqlx::PgConnection,
+        job: &Job,
+        result: String,
+    ) -> Result<(), String> {
+        let done = sqlx::query(
+            r#"
+            UPDATE jobs
+            SET status = $1, result = $2, updated_at = $3
+            WHERE id = $4 AND status = $5
+            "#,
+        )
+        .bind(JobStatus::Completed.to_string())
+        .bind(result)
+        .bind(chrono::Utc::now().timestamp())
+        .bind(&job.id)
+        .bind(JobStatus::Processing.to_string())
+        .execute(tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        if done.rows_affected() == 0 {
+            return Err(format!("job {} is no longer processing, handoff skipped", job.id));
+        }
+        Ok(())
+    }
+
+    /// Complete `job` and queue the next stage in one transaction: either both
+    /// happen or neither does, and a job is handed off at most once.
     pub async fn handoff_job(
         &self,
         job: &Job,
         agent: agent::AgentType,
         payload: String,
     ) -> Result<(), String> {
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+
+        Self::complete_processing(&mut tx, job, payload.clone()).await?;
+
         if job.agent != agent {
-            self.create_job(
-                job.production_id.clone(),
-                job.agent.clone(),
-                agent,
-                payload.clone(),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
+            insert_job(&mut *tx, job.production_id.clone(), job.agent.clone(), agent, payload)
+                .await
+                .map_err(|e| e.to_string())?;
         }
 
-        self.complete_job(&job.id, payload)
+        tx.commit().await.map_err(|e| e.to_string())
+    }
+
+    /// Last step of a production: complete the job and the production together.
+    pub async fn complete_production(&self, job: &Job, result: String) -> Result<(), String> {
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+
+        Self::complete_processing(&mut tx, job, result).await?;
+        update_production_status(&mut *tx, &job.production_id, ProductionStatus::Completed)
             .await
             .map_err(|e| e.to_string())?;
 
-        Ok(())
+        tx.commit().await.map_err(|e| e.to_string())
     }
 
     pub async fn create_production(
@@ -585,6 +736,48 @@ pub mod test_support {
 mod tests {
     use super::*;
     use super::test_support::{run, server_options, TestDb};
+    use crate::agent::AgentType;
+
+    const ALL_AGENTS: [AgentType; 7] = [
+        AgentType::Producer,
+        AgentType::Planner,
+        AgentType::Writer,
+        AgentType::Builder,
+        AgentType::Renderer,
+        AgentType::Publisher,
+        AgentType::Cleaner,
+    ];
+
+    async fn job_column(db: &DbManager, id: &str, column: &str) -> String {
+        sqlx::query_scalar(AssertSqlSafe(format!("SELECT {column}::TEXT FROM jobs WHERE id = $1")))
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn count_jobs(db: &DbManager, agent: &str) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE agent = $1")
+            .bind(agent)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn production_status(db: &DbManager, id: &str) -> String {
+        sqlx::query_scalar("SELECT status FROM productions WHERE id = $1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+    }
+
+    /// A claimed job of `agent`, in a fresh production.
+    async fn claimed(db: &DbManager, agent: AgentType) -> Job {
+        let production = db.create_production("kids_edu", "t".into()).await.unwrap();
+        db.create_job(production, AgentType::Producer, agent.clone(), "{}".into()).await.unwrap();
+        db.claim_job(&[agent]).await.unwrap().expect("job claimable")
+    }
 
     /// Options for a database that does not exist yet. The quote and the
     /// uppercase letter in its name only survive correct quoting.
@@ -626,20 +819,20 @@ mod tests {
 
         // A retried job waits for its backoff before it can be claimed again.
         db.create_job(kids.clone(), agent::AgentType::Producer, agent::AgentType::Planner, "{}".into()).await.unwrap();
-        let job = db.claim_job().await.unwrap().expect("job claimable");
+        let job = db.claim_job(&ALL_AGENTS).await.unwrap().expect("job claimable");
         db.retry_job(&job.id, job.retry_count, "boom".into()).await.unwrap();
-        assert!(db.claim_job().await.unwrap().is_none(), "retry must wait for its backoff");
+        assert!(db.claim_job(&ALL_AGENTS).await.unwrap().is_none(), "retry must wait for its backoff");
 
         // A job left in `processing` by a crash is requeued at startup.
         sqlx::query("UPDATE jobs SET run_after = NULL WHERE id = $1").bind(&job.id).execute(&db.pool).await.unwrap();
-        let job = db.claim_job().await.unwrap().expect("claimable after backoff");
+        let job = db.claim_job(&ALL_AGENTS).await.unwrap().expect("claimable after backoff");
         assert_eq!(job.retry_count, 1);
         assert_eq!(db.recover_interrupted_jobs().await.unwrap(), 1);
-        let job = db.claim_job().await.unwrap().expect("claimable after recovery");
+        let job = db.claim_job(&ALL_AGENTS).await.unwrap().expect("claimable after recovery");
 
         // Releasing (agent pool full) keeps the retry count; failing marks the production failed.
         db.release_job(&job.id).await.unwrap();
-        let job = db.claim_job().await.unwrap().unwrap();
+        let job = db.claim_job(&ALL_AGENTS).await.unwrap().unwrap();
         assert_eq!(job.retry_count, 1);
         db.fail_job(&job, "gave up".into()).await.unwrap();
         let status: String = sqlx::query_scalar("SELECT status FROM productions WHERE id = $1")
@@ -663,7 +856,7 @@ mod tests {
         // A claim may find every remaining row locked and return nothing, so retry in rounds.
         let mut claimed = Vec::new();
         for _ in 0..20 {
-            let results = futures::future::join_all((0..30).map(|_| db.claim_job())).await;
+            let results = futures::future::join_all((0..30).map(|_| db.claim_job(&ALL_AGENTS))).await;
             claimed.extend(results.into_iter().filter_map(|job| job.unwrap()).map(|job| job.id));
             if claimed.len() >= 20 {
                 break;
@@ -781,7 +974,7 @@ mod tests {
         db.create_job(production, agent::AgentType::Producer, agent::AgentType::Planner, "{}".into()).await.unwrap();
         assert!(db.agent_is_busy(agent::AgentType::Planner).await.unwrap());
 
-        let job = db.claim_job().await.unwrap().expect("job claimable");
+        let job = db.claim_job(&ALL_AGENTS).await.unwrap().expect("job claimable");
         db.complete_job(&job.id, "done".into()).await.unwrap();
         assert!(!db.agent_is_busy(agent::AgentType::Planner).await.unwrap());
 
@@ -793,5 +986,99 @@ mod tests {
         assert_eq!(retry_delay_secs(0), 60);
         assert_eq!(retry_delay_secs(1), 120);
         assert_eq!(retry_delay_secs(10), 3600);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_handoff_completes_once() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+        let job = claimed(db, AgentType::Builder).await;
+
+        db.handoff_job(&job, AgentType::Renderer, "next".into()).await.unwrap();
+        assert_eq!(count_jobs(db, "renderer").await, 1);
+        assert_eq!(job_column(db, &job.id, "status").await, "completed");
+
+        assert!(db.handoff_job(&job, AgentType::Renderer, "again".into()).await.is_err());
+        assert_eq!(count_jobs(db, "renderer").await, 1);
+
+        test.drop_schema().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_handoff_is_atomic() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+        let job = claimed(db, AgentType::Builder).await;
+
+        sqlx::raw_sql(AssertSqlSafe(
+            "CREATE FUNCTION refuse_renderer() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$ LANGUAGE plpgsql;
+             CREATE TRIGGER refuse_renderer BEFORE INSERT ON jobs FOR EACH ROW WHEN (NEW.agent = 'renderer') EXECUTE FUNCTION refuse_renderer();"
+                .to_string(),
+        ))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        assert!(db.handoff_job(&job, AgentType::Renderer, "next".into()).await.is_err());
+        assert_eq!(job_column(db, &job.id, "status").await, "processing");
+        assert_eq!(count_jobs(db, "renderer").await, 0);
+
+        test.drop_schema().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_finished_jobs_are_not_retried_or_failed() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+        let job = claimed(db, AgentType::Builder).await;
+        db.handoff_job(&job, AgentType::Renderer, "next".into()).await.unwrap();
+
+        db.retry_job(&job.id, job.retry_count, "late error".into()).await.unwrap();
+        db.fail_job(&job, "late error".into()).await.unwrap();
+
+        assert_eq!(job_column(db, &job.id, "status").await, "completed");
+        assert_eq!(job_column(db, &job.id, "retry_count").await, "0");
+        assert_eq!(production_status(db, &job.production_id).await, "running");
+
+        test.drop_schema().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_claim_only_agents_with_capacity() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+        let production = db.create_production("kids_edu", "t".into()).await.unwrap();
+        db.create_job(production.clone(), AgentType::Planner, AgentType::Builder, "{}".into()).await.unwrap();
+        db.create_job(production, AgentType::Planner, AgentType::Writer, "{}".into()).await.unwrap();
+
+        let writer = db.claim_job(&[AgentType::Writer]).await.unwrap().expect("writer job");
+        assert_eq!(writer.agent, AgentType::Writer);
+        assert!(db.claim_job(&[]).await.unwrap().is_none());
+        assert!(db.claim_job(&[AgentType::Writer]).await.unwrap().is_none());
+
+        let builder = db.claim_job(&[AgentType::Builder]).await.unwrap().expect("builder job still pending");
+        assert_eq!(builder.agent, AgentType::Builder);
+
+        test.drop_schema().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_complete_production_once() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+        let job = claimed(db, AgentType::Cleaner).await;
+
+        db.complete_production(&job, "DONE".into()).await.unwrap();
+        assert_eq!(job_column(db, &job.id, "status").await, "completed");
+        assert_eq!(production_status(db, &job.production_id).await, "completed");
+
+        assert!(db.complete_production(&job, "DONE".into()).await.is_err());
+
+        test.drop_schema().await;
     }
 }

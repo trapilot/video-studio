@@ -16,7 +16,7 @@ STUDIO_PROFILE=<id> cargo run   # scheduler + agents, runs forever
 
 - Do not `cargo run` without asking: it calls paid APIs, may open an OAuth browser flow on :8080 and uploads videos publicly to YouTube.
 - Requires `ffmpeg` and `ffprobe` on PATH, a PostgreSQL server (the database is created on first start if the role has `CREATEDB`, otherwise run `createdb` once) and a `.env` copied from `.env.example` with `DATABASE_URL` set.
-- Speech: local Piper in `tools/` (gitignored) if present, otherwise ElevenLabs (`ELEVEN_LABS_KEY_n`).
+- Speech: local Piper in `tools/` (gitignored) if present, otherwise ElevenLabs (`ELEVEN_LABS_KEY`).
 - No minimum Rust version is pinned; use a recent stable toolchain.
 - Verify with `cargo check` and `cargo test`.
 
@@ -27,18 +27,18 @@ STUDIO_PROFILE=<id> cargo run   # scheduler + agents, runs forever
 | Startup, `AppState`, provider and uploader registration | `src/main.rs` |
 | Engine: scheduler task + dispatch loop + pool sizes | `src/studio.rs` (`Studio`) |
 | `Agent` trait, `AgentType`, `AgentPool` (retry/fail), `AgentError`, `job_profile` | `src/agent.rs` |
-| Agents | `src/agents/{producer,planner,writer,builder,renderer,publisher,cleaner}.rs` |
+| Agents | `src/agents/{producer,planner,writer,builder,renderer,publisher,cleaner}.rs`; the shared Gemini JSON call is `src/agents/llm.rs` (`generate_json`) |
 | Payloads, `Motion`, `Transition`, `Position`, `Storyboard::from_llm_json`, `Shot::image_prompt` | `src/entities/storyboard.rs` |
 | Profiles (`StudioProfile`, `PROFILES`) | `src/entities/profile.rs` |
 | Characters (TOML loading, validation, `describe`) | `src/entities/character.rs`, data in `data/characters/` |
-| Queue, productions, topics, OAuth tokens | `src/db.rs`, `migrations/` |
+| Queue, productions, topics, OAuth tokens, upload ledger | `src/db.rs`, `migrations/` |
 | `Job`, `Production`, statuses, `OAuthToken` | `src/models/` |
 | Provider manager (keys, round-robin, limits) | `src/provider.rs` |
 | Provider clients | `src/providers/{gemini,cf_worker,eleven_labs}.rs` |
 | Uploaders and manager | `src/uploader.rs`, `src/uploaders/{youtube,tiktok}.rs` |
 | YouTube OAuth (callback server on :8080, refresh) | `src/oauth.rs` |
 | Static settings (`video`, `productions_per_day`, `image`, `tts`, `voice`) | `src/config.rs` |
-| Atomic writes, `is_image`, `truncate_chars` | `src/helper.rs` |
+| Atomic writes, `is_image`, `truncate_chars`, `http_client()` (shared client with timeouts), `extract_json` | `src/helper.rs` |
 
 ## Provider wiring
 
@@ -47,14 +47,17 @@ STUDIO_PROFILE=<id> cargo run   # scheduler + agents, runs forever
 - Speech: Builder checks at runtime for `./tools/piper/piper` and `./tools/models/en_US-lessac-medium.onnx`. Both present: local Piper. Otherwise: ElevenLabs (`Provider::ElevenLabs`, concurrency 2). `voice_id` applies in ElevenLabs mode only.
 - Registered in `AppState::build`: Gemini (2), CFWorker (10), ElevenLabs (2). Uploaders: YouTube only; `TiktokUploader` exists but is not registered.
 
+Keys: `{P}_KEY` first, then `{P}_KEY_<n>` by number (`provider::credentials_from_vars`); keys are identified by index, never by value. Every HTTP call uses `helper::http_client()` (timeouts); error answers are classified only on non-2xx responses. Only provider failures count for the circuit breaker.
+
 Agents never call HTTP APIs directly. They use `state.services.providers.acquire(&Provider::X)` then `guard.call(request)`. Keep it that way.
 
 ## State and resume semantics
 
-- State is the `jobs` and `productions` tables in the PostgreSQL database `DATABASE_URL`. Run one studio per database. A job payload is the JSON of the previous agent's output; handoff is `db.handoff_job`.
+- State is the `jobs` and `productions` tables in the PostgreSQL database `DATABASE_URL`. Run one studio per database. A job payload is the JSON of the previous agent's output; handoff is `db.handoff_job`, one transaction that completes the job (only while `processing`) and queues the next. Make it the last fallible step of an agent. `retry_job` and `fail_job` ignore finished jobs. The dispatch loop claims only jobs of agents with a free pool slot (`claim_job(&free)`).
 - Failure: `AgentPool` calls `retry_job` (backoff via `jobs.run_after`, 60 s doubling to 1 h, `db::retry_delay_secs`) while `agent::should_retry` allows it (`max_retry` = 3 total attempts), then `fail_job` (job and production `failed`).
 - Startup: `recover_interrupted_jobs` requeues jobs left `processing`.
-- The Cleaner marks the production `completed`.
+- The Cleaner calls `db.complete_production` (job and production `completed` in one transaction).
+- Uploads are at most once: the Publisher goes through the `uploads` ledger (`db.begin_upload`, `finish_upload`, ...). An upload with an unknown result is never repeated automatically; the operator checks the channel and deletes the `uploads` row.
 - `APP_VERSION` (`src/db.rs`) filters which jobs are claimed and counted busy. Bump it after an incompatible payload change so old jobs are ignored.
 - At startup the database is created if missing and pending files of `migrations/` are applied once each, in order. To change the schema, add `migrations/NNNN_name.sql` with the next number (LF endings). Never edit or delete an applied migration: startup stops with an error.
 - New fields on payload structs should be `Option<T>` or `#[serde(default)]` so queued jobs still decode.
