@@ -1087,4 +1087,19 @@ mod tests {
         }
         assert!(manager.acquire(&Provider::Gemini).await.is_some());
     }
+
+    #[test]
+    fn success_answers_are_never_errors() {
+        use crate::providers::cf_worker::CFWorkerClient;
+        use crate::providers::eleven_labs::ElevenLabsClient;
+        use crate::providers::gemini::GeminiClient;
+
+        let ok = reqwest::StatusCode::OK;
+        for body in ["quota", "overloaded", "high demand", "UNAVAILABLE", "rate limit", "RESOURCE_EXHAUSTED", "quota_exceeded"] {
+            let text = format!("a script that talks about {body} and more");
+            assert!(GeminiClient.ensure_success(ok, &text).is_ok(), "gemini: {body}");
+            assert!(CFWorkerClient.ensure_success(ok, &text).is_ok(), "cf: {body}");
+            assert!(ElevenLabsClient.ensure_success(ok, &text).is_ok(), "eleven: {body}");
+        }
+    }
 }
