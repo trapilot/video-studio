@@ -94,7 +94,7 @@ impl Studio {
 
     async fn dispatch(&self) {
         loop {
-            let job = match self.state.services.db.claim_job().await {
+            let job = match self.state.services.db.claim_job(&[]).await {
                 Ok(Some(job)) => job,
                 result => {
                     if let Err(e) = result {

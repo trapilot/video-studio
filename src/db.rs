@@ -188,7 +188,7 @@ impl DbManager {
         Ok(())
     }
 
-    pub async fn claim_job(&self) -> Result<Option<Job>, sqlx::Error> {
+    pub async fn claim_job(&self, _agents: &[agent::AgentType]) -> Result<Option<Job>, sqlx::Error> {
         let job = sqlx::query_as::<_, Job>(
             r#"
             UPDATE jobs
@@ -347,6 +347,10 @@ impl DbManager {
 
         // println!("Rollback: {}", result.rows_affected() == 1);
         Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn complete_production(&self, _job: &Job, _result: String) -> Result<(), String> {
+        Ok(())
     }
 
     pub async fn handoff_job(
@@ -585,6 +589,48 @@ pub mod test_support {
 mod tests {
     use super::*;
     use super::test_support::{run, server_options, TestDb};
+    use crate::agent::AgentType;
+
+    const ALL_AGENTS: [AgentType; 7] = [
+        AgentType::Producer,
+        AgentType::Planner,
+        AgentType::Writer,
+        AgentType::Builder,
+        AgentType::Renderer,
+        AgentType::Publisher,
+        AgentType::Cleaner,
+    ];
+
+    async fn job_column(db: &DbManager, id: &str, column: &str) -> String {
+        sqlx::query_scalar(AssertSqlSafe(format!("SELECT {column}::TEXT FROM jobs WHERE id = $1")))
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn count_jobs(db: &DbManager, agent: &str) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE agent = $1")
+            .bind(agent)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn production_status(db: &DbManager, id: &str) -> String {
+        sqlx::query_scalar("SELECT status FROM productions WHERE id = $1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+    }
+
+    /// A claimed job of `agent`, in a fresh production.
+    async fn claimed(db: &DbManager, agent: AgentType) -> Job {
+        let production = db.create_production("kids_edu", "t".into()).await.unwrap();
+        db.create_job(production, AgentType::Producer, agent.clone(), "{}".into()).await.unwrap();
+        db.claim_job(&[agent]).await.unwrap().expect("job claimable")
+    }
 
     /// Options for a database that does not exist yet. The quote and the
     /// uppercase letter in its name only survive correct quoting.
@@ -626,20 +672,20 @@ mod tests {
 
         // A retried job waits for its backoff before it can be claimed again.
         db.create_job(kids.clone(), agent::AgentType::Producer, agent::AgentType::Planner, "{}".into()).await.unwrap();
-        let job = db.claim_job().await.unwrap().expect("job claimable");
+        let job = db.claim_job(&ALL_AGENTS).await.unwrap().expect("job claimable");
         db.retry_job(&job.id, job.retry_count, "boom".into()).await.unwrap();
-        assert!(db.claim_job().await.unwrap().is_none(), "retry must wait for its backoff");
+        assert!(db.claim_job(&ALL_AGENTS).await.unwrap().is_none(), "retry must wait for its backoff");
 
         // A job left in `processing` by a crash is requeued at startup.
         sqlx::query("UPDATE jobs SET run_after = NULL WHERE id = $1").bind(&job.id).execute(&db.pool).await.unwrap();
-        let job = db.claim_job().await.unwrap().expect("claimable after backoff");
+        let job = db.claim_job(&ALL_AGENTS).await.unwrap().expect("claimable after backoff");
         assert_eq!(job.retry_count, 1);
         assert_eq!(db.recover_interrupted_jobs().await.unwrap(), 1);
-        let job = db.claim_job().await.unwrap().expect("claimable after recovery");
+        let job = db.claim_job(&ALL_AGENTS).await.unwrap().expect("claimable after recovery");
 
         // Releasing (agent pool full) keeps the retry count; failing marks the production failed.
         db.release_job(&job.id).await.unwrap();
-        let job = db.claim_job().await.unwrap().unwrap();
+        let job = db.claim_job(&ALL_AGENTS).await.unwrap().unwrap();
         assert_eq!(job.retry_count, 1);
         db.fail_job(&job, "gave up".into()).await.unwrap();
         let status: String = sqlx::query_scalar("SELECT status FROM productions WHERE id = $1")
@@ -663,7 +709,7 @@ mod tests {
         // A claim may find every remaining row locked and return nothing, so retry in rounds.
         let mut claimed = Vec::new();
         for _ in 0..20 {
-            let results = futures::future::join_all((0..30).map(|_| db.claim_job())).await;
+            let results = futures::future::join_all((0..30).map(|_| db.claim_job(&ALL_AGENTS))).await;
             claimed.extend(results.into_iter().filter_map(|job| job.unwrap()).map(|job| job.id));
             if claimed.len() >= 20 {
                 break;
@@ -781,7 +827,7 @@ mod tests {
         db.create_job(production, agent::AgentType::Producer, agent::AgentType::Planner, "{}".into()).await.unwrap();
         assert!(db.agent_is_busy(agent::AgentType::Planner).await.unwrap());
 
-        let job = db.claim_job().await.unwrap().expect("job claimable");
+        let job = db.claim_job(&ALL_AGENTS).await.unwrap().expect("job claimable");
         db.complete_job(&job.id, "done".into()).await.unwrap();
         assert!(!db.agent_is_busy(agent::AgentType::Planner).await.unwrap());
 
@@ -793,5 +839,99 @@ mod tests {
         assert_eq!(retry_delay_secs(0), 60);
         assert_eq!(retry_delay_secs(1), 120);
         assert_eq!(retry_delay_secs(10), 3600);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_handoff_completes_once() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+        let job = claimed(db, AgentType::Builder).await;
+
+        db.handoff_job(&job, AgentType::Renderer, "next".into()).await.unwrap();
+        assert_eq!(count_jobs(db, "renderer").await, 1);
+        assert_eq!(job_column(db, &job.id, "status").await, "completed");
+
+        assert!(db.handoff_job(&job, AgentType::Renderer, "again".into()).await.is_err());
+        assert_eq!(count_jobs(db, "renderer").await, 1);
+
+        test.drop_schema().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_handoff_is_atomic() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+        let job = claimed(db, AgentType::Builder).await;
+
+        sqlx::raw_sql(AssertSqlSafe(
+            "CREATE FUNCTION refuse_renderer() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$ LANGUAGE plpgsql;
+             CREATE TRIGGER refuse_renderer BEFORE INSERT ON jobs FOR EACH ROW WHEN (NEW.agent = 'renderer') EXECUTE FUNCTION refuse_renderer();"
+                .to_string(),
+        ))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        assert!(db.handoff_job(&job, AgentType::Renderer, "next".into()).await.is_err());
+        assert_eq!(job_column(db, &job.id, "status").await, "processing");
+        assert_eq!(count_jobs(db, "renderer").await, 0);
+
+        test.drop_schema().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_finished_jobs_are_not_retried_or_failed() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+        let job = claimed(db, AgentType::Builder).await;
+        db.handoff_job(&job, AgentType::Renderer, "next".into()).await.unwrap();
+
+        db.retry_job(&job.id, job.retry_count, "late error".into()).await.unwrap();
+        db.fail_job(&job, "late error".into()).await.unwrap();
+
+        assert_eq!(job_column(db, &job.id, "status").await, "completed");
+        assert_eq!(job_column(db, &job.id, "retry_count").await, "0");
+        assert_eq!(production_status(db, &job.production_id).await, "running");
+
+        test.drop_schema().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_claim_only_agents_with_capacity() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+        let production = db.create_production("kids_edu", "t".into()).await.unwrap();
+        db.create_job(production.clone(), AgentType::Planner, AgentType::Builder, "{}".into()).await.unwrap();
+        db.create_job(production, AgentType::Planner, AgentType::Writer, "{}".into()).await.unwrap();
+
+        let writer = db.claim_job(&[AgentType::Writer]).await.unwrap().expect("writer job");
+        assert_eq!(writer.agent, AgentType::Writer);
+        assert!(db.claim_job(&[]).await.unwrap().is_none());
+        assert!(db.claim_job(&[AgentType::Writer]).await.unwrap().is_none());
+
+        let builder = db.claim_job(&[AgentType::Builder]).await.unwrap().expect("builder job still pending");
+        assert_eq!(builder.agent, AgentType::Builder);
+
+        test.drop_schema().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_complete_production_once() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+        let job = claimed(db, AgentType::Cleaner).await;
+
+        db.complete_production(&job, "DONE".into()).await.unwrap();
+        assert_eq!(job_column(db, &job.id, "status").await, "completed");
+        assert_eq!(production_status(db, &job.production_id).await, "completed");
+
+        assert!(db.complete_production(&job, "DONE".into()).await.is_err());
+
+        test.drop_schema().await;
     }
 }
