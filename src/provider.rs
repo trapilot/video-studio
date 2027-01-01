@@ -242,6 +242,7 @@ pub struct ProviderManager {
 #[derive(Clone)]
 pub struct ProviderGuard {
     provider: Provider,
+    key_index: usize,
     credential: ApiCredential,
     client: Arc<dyn ProviderClient>,
     manager: ProviderManager,
@@ -493,6 +494,7 @@ impl ProviderManager {
                     provider, idx + 1, key.daily_used, state.running, state.maximum,
                 );
                 return Some(ProviderGuard {
+                    key_index: idx,
                     credential,
                     provider: provider.clone(),
                     client: client.clone(),
@@ -569,6 +571,22 @@ impl ProviderManager {
             let now = Self::now_day();
             
             if let Some(key) = runtime.state.keys.iter_mut().find(|k| k.credential.api_key == api_key) {
+                key.blocked_until = now + seconds;
+            }
+        }
+    }
+
+    /// Block the key at `index` for `seconds`.
+    async fn block_key_index(&self, provider: &Provider, index: usize, seconds: u64) {
+        let runtime_mutex = {
+            let map = self.inner.read().await;
+            map.get(provider).cloned()
+        };
+        if let Some(mutex) = runtime_mutex {
+            let mut runtime = mutex.lock().await;
+            let now = Self::now_day();
+            let Some(value) = runtime.state.keys.get(index).map(|k| k.credential.api_key.clone()) else { return };
+            for key in runtime.state.keys.iter_mut().filter(|k| k.credential.api_key == value) {
                 key.blocked_until = now + seconds;
             }
         }
@@ -864,7 +882,7 @@ mod tests {
             ProviderConfig { daily_limit: None, retry_after: 5, reset_daily: false, reset_monthly: false, reset_time: None }
         }
         async fn call(&self, _: &ProviderRequest, _: &ApiCredential) -> Result<ProviderResponse, ProviderError> {
-            Err(ProviderError::Http { provider: "test".into(), status: 500, body: "boom".into() })
+            Err(ProviderError::ClientResponse { client: "test".into(), error: "boom".into() })
         }
         fn is_auth_error(&self, _: u16, _: &str) -> bool { false }
         fn is_quota_error(&self, _: u16, _: &str) -> bool { false }
@@ -1103,5 +1121,118 @@ mod tests {
             });
             assert!(!numbered, "numbered key in .env.example: {name}");
         }
+    }
+
+    fn cfg() -> ProviderConfig {
+        ProviderConfig { daily_limit: None, retry_after: 5, reset_daily: false, reset_monthly: false, reset_time: None }
+    }
+
+    fn key(k: &str) -> ApiCredential {
+        ApiCredential { api_key: k.into(), account_id: None }
+    }
+
+    #[tokio::test]
+    async fn blocking_is_by_key_index() {
+        let manager = ProviderManager::new();
+        manager.register_with_keys(Arc::new(AlwaysFails), 10, "VIDEO_STUDIO_TEST_UNSET").await;
+        manager.add_key(&Provider::Gemini, &cfg(), key("k")).await;
+        manager.add_key(&Provider::Gemini, &cfg(), key("k")).await;
+
+        manager.block_key_index(&Provider::Gemini, 0, 3600).await;
+
+        for _ in 0..3 {
+            let guard = manager.acquire(&Provider::Gemini).await.expect("second entry is still usable");
+            assert_eq!(guard.key_index, 1);
+        }
+    }
+
+    /// Records how many calls run at the same time.
+    struct Counting {
+        in_flight: std::sync::atomic::AtomicU32,
+        max: std::sync::atomic::AtomicU32,
+    }
+
+    #[async_trait::async_trait]
+    impl ProviderClient for Counting {
+        fn provider(&self) -> Provider { Provider::ElevenLabs }
+        fn config(&self) -> ProviderConfig { cfg() }
+        async fn call(&self, _: &ProviderRequest, c: &ApiCredential) -> Result<ProviderResponse, ProviderError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let now = self.in_flight.fetch_add(1, SeqCst) + 1;
+            self.max.fetch_max(now, SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            self.in_flight.fetch_sub(1, SeqCst);
+            Ok(ProviderResponse::Text(c.api_key.clone()))
+        }
+        fn is_auth_error(&self, _: u16, _: &str) -> bool { false }
+        fn is_quota_error(&self, _: u16, _: &str) -> bool { false }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn provider_concurrency_limit_holds() {
+        let client = Arc::new(Counting { in_flight: Default::default(), max: Default::default() });
+        let manager = ProviderManager::new();
+        manager.register_with_keys(client.clone(), 2, "VIDEO_STUDIO_TEST_UNSET").await;
+        manager.add_key(&Provider::ElevenLabs, &cfg(), key("k")).await;
+
+        let mut tasks = Vec::new();
+        for _ in 0..50 {
+            let manager = manager.clone();
+            tasks.push(tokio::spawn(async move {
+                let guard = manager.acquire(&Provider::ElevenLabs).await.expect("slot");
+                guard.call(req()).await.is_ok()
+            }));
+        }
+        for task in tasks {
+            assert!(task.await.unwrap());
+        }
+        let max = client.max.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(max <= 2, "{max} calls ran at once");
+        assert!(max >= 1);
+    }
+
+    #[tokio::test]
+    async fn dropped_guard_frees_slot_at_once() {
+        let manager = ProviderManager::new();
+        manager.register_with_keys(Arc::new(AlwaysFails), 1, "VIDEO_STUDIO_TEST_UNSET").await;
+        manager.add_key(&Provider::Gemini, &cfg(), key("k")).await;
+
+        let guard = manager.acquire(&Provider::Gemini).await.unwrap();
+        drop(guard);
+        let second = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            manager.acquire(&Provider::Gemini),
+        )
+        .await;
+        assert!(matches!(second, Ok(Some(_))), "slot was not free right after the drop");
+    }
+
+    /// Always answers HTTP 400 (a bad request, not a provider outage).
+    struct RejectsRequests;
+
+    #[async_trait::async_trait]
+    impl ProviderClient for RejectsRequests {
+        fn provider(&self) -> Provider { Provider::Gemini }
+        fn config(&self) -> ProviderConfig { cfg() }
+        async fn call(&self, _: &ProviderRequest, _: &ApiCredential) -> Result<ProviderResponse, ProviderError> {
+            Err(ProviderError::Http { provider: "t".into(), status: 400, body: "bad prompt".into() })
+        }
+        fn is_auth_error(&self, _: u16, _: &str) -> bool { false }
+        fn is_quota_error(&self, _: u16, _: &str) -> bool { false }
+    }
+
+    #[tokio::test]
+    async fn request_errors_do_not_open_circuit() {
+        let manager = ProviderManager::new();
+        manager.register_with_keys(Arc::new(RejectsRequests), 10, "VIDEO_STUDIO_TEST_UNSET").await;
+        manager.add_key(&Provider::Gemini, &cfg(), key("k")).await;
+
+        for _ in 0..6 {
+            let guard = manager.acquire(&Provider::Gemini).await.expect("circuit stays closed");
+            assert!(guard.call(req()).await.is_err());
+            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(manager.acquire(&Provider::Gemini).await.is_some());
     }
 }
