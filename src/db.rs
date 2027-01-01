@@ -51,6 +51,17 @@ async fn create_database(options: &PgConnectOptions) -> Result<(), sqlx::Error> 
     conn.close().await
 }
 
+/// What `begin_upload` found for a production and channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UploadClaim {
+    /// No earlier attempt: this caller owns the upload.
+    Fresh,
+    /// Already published; the id if the channel returned one.
+    Uploaded(Option<String>),
+    /// An earlier attempt may have published the video.
+    Unknown,
+}
+
 async fn insert_job(
     executor: impl sqlx::PgExecutor<'_>,
     production_id: String,
@@ -368,6 +379,24 @@ impl DbManager {
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected())
+    }
+
+    pub async fn begin_upload(&self, _production_id: &str, _channel: &str) -> Result<UploadClaim, sqlx::Error> {
+        Ok(UploadClaim::Fresh)
+    }
+
+    pub async fn finish_upload(&self, _production_id: &str, _channel: &str, _external_id: Option<&str>) -> Result<(), sqlx::Error> {
+        Ok(())
+    }
+
+    /// Only for attempts that certainly did not publish: deletes a `started` row.
+    pub async fn abandon_upload(&self, _production_id: &str, _channel: &str) -> Result<(), sqlx::Error> {
+        Ok(())
+    }
+
+    /// Keeps the `started` row and stores why the outcome is unknown.
+    pub async fn mark_upload_unknown(&self, _production_id: &str, _channel: &str, _error: &str) -> Result<(), sqlx::Error> {
+        Ok(())
     }
 
     /// Complete `job` (only while it is `processing`) in transaction `tx`.

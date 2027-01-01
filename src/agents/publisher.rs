@@ -37,6 +37,7 @@ impl Agent for PublisherAgent {
         let results = state.services.uploaders
             .upload_all(
                 &state.services.db,
+                &job.production_id,
                 &final_cut.video_path,
                 &final_cut.title,
                 configs

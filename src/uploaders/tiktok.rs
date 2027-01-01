@@ -27,8 +27,14 @@ impl Uploader for TiktokUploader {
         video_path: &str,
         title: &str,
         config: ChannelConfig
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, UploadError> {
         println!("Uploading Tiktok");
+        self.upload_internal(video_path, title, config).await.map(|_| None).map_err(UploadError::Rejected)
+    }
+}
+
+impl TiktokUploader {
+    async fn upload_internal(&self, video_path: &str, title: &str, config: ChannelConfig) -> Result<(), String> {
 
         if self.access_token.trim().is_empty() {
             return Err("Missing TIKTOK_ACCESS_TOKEN".to_string());

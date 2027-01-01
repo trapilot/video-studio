@@ -24,16 +24,16 @@ impl Uploader for YoutubeUploader {
         video_path: &str,
         title: &str,
         config: ChannelConfig,
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, UploadError> {
         println!("Uploading Youtube");
 
         let oauth_token = oauth::get_youtube_token(&db)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| UploadError::Rejected(e.to_string()))?;
 
         let access_token = oauth_token
             .access_token
-            .ok_or_else(|| "Missing youtube access token".to_string())?;
+            .ok_or_else(|| UploadError::Rejected("Missing youtube access token".to_string()))?;
 
         self.upload_internal(
             video_path,
@@ -42,6 +42,8 @@ impl Uploader for YoutubeUploader {
             &access_token,
         )
         .await
+        .map(|_| None)
+        .map_err(UploadError::Rejected)
     }
 }
 
@@ -128,6 +130,11 @@ impl YoutubeUploader {
 /// Whole-request limit for the video upload (large body, slow links).
 const YOUTUBE_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
 
+/// Classify YouTube's answer to the upload request.
+fn read_upload_answer(_status: u16, _body: &str) -> Result<Option<String>, UploadError> {
+    Ok(None)
+}
+
 /// YouTube rejects titles over 100 characters or containing angle brackets.
 fn youtube_title(title: &str) -> String {
     let clean: String = title.chars().filter(|c| *c != '<' && *c != '>').collect();
@@ -142,6 +149,13 @@ fn youtube_title(title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn youtube_answer_is_classified() {
+        assert!(matches!(read_upload_answer(200, r#"{"id":"abc"}"#), Ok(Some(id)) if id == "abc"));
+        assert!(matches!(read_upload_answer(200, "x"), Ok(None)));
+        assert!(matches!(read_upload_answer(403, r#"{"error":"quota"}"#), Err(UploadError::Rejected(_))));
+    }
 
     #[test]
     fn youtube_title_is_sanitized() {
