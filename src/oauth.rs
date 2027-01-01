@@ -59,22 +59,34 @@ fn client_credentials() -> Result<(String, String), String> {
 }
 
 fn check_client_credentials(id: &str, secret: &str) -> Result<(String, String), String> {
+    let (id, secret) = (id.trim(), secret.trim());
+    if id.is_empty() || secret.is_empty() {
+        return Err("set YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET, or YOUTUBE_REFRESH_TOKEN".to_string());
+    }
     Ok((id.to_string(), secret.to_string()))
 }
 
 /// The Google consent URL, with every parameter encoded.
-pub fn authorize_url(client_id: &str, _state: &str) -> String {
-    format!("https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}", client_id, REDIRECT_URI)
+pub fn authorize_url(client_id: &str, state: &str) -> String {
+    reqwest::Url::parse_with_params(
+        "https://accounts.google.com/o/oauth2/v2/auth",
+        &[
+            ("client_id", client_id),
+            ("redirect_uri", REDIRECT_URI),
+            ("response_type", "code"),
+            ("scope", "https://www.googleapis.com/auth/youtube.upload"),
+            ("access_type", "offline"),
+            ("prompt", "consent"),
+            ("state", state),
+        ],
+    )
+    .map(|url| url.to_string())
+    .unwrap_or_default()
 }
 
 /// True if the callback carries the `state` we issued.
-fn state_matches(_params: &HashMap<String, String>, _expected: &str) -> bool {
-    true
-}
-
-/// Listen for Google's redirect on `addr` until the login succeeds.
-async fn serve_callback(_db: Arc<DbManager>, _state: String, _addr: std::net::SocketAddr) -> Result<(), String> {
-    Ok(())
+fn state_matches(params: &HashMap<String, String>, expected: &str) -> bool {
+    params.get("state").is_some_and(|s| s == expected)
 }
 
 fn is_authorized(token: &OAuthToken) -> bool {
@@ -82,36 +94,71 @@ fn is_authorized(token: &OAuthToken) -> bool {
 }
 
 pub async fn start_oauth_server(db: &Arc<DbManager>) {
+    let (client_id, client_secret) = match client_credentials() {
+        Ok(credentials) => credentials,
+        Err(e) => {
+            eprintln!("🔴 YouTube: {}", e);
+            return;
+        }
+    };
+
     let dbc = db.clone();
 
     tokio::spawn(async move {
-        if let Err(e) = init_youtube_oauth(&dbc).await {
+        // Proves the callback comes from the login we started.
+        let state = uuid::Uuid::new_v4().simple().to_string();
+
+        if let Err(e) = init_youtube_oauth(&dbc, &client_id, &client_secret, &state).await {
             eprintln!("OAuth init failed: {}", e);
         }
 
-        start_callback_server(dbc).await;
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 8080));
+        if let Err(e) = serve_callback(dbc, state, addr).await {
+            eprintln!("🔴 YouTube: {}", e);
+        }
     });
 }
 
-async fn start_callback_server(db: Arc<DbManager>) {
-    let db_filter = warp::any().map(move || db.clone());
+/// Listen for Google's redirect on `addr` until the login succeeds.
+async fn serve_callback(
+    db: Arc<DbManager>,
+    state: String,
+    addr: std::net::SocketAddr,
+) -> Result<(), String> {
+    let done = Arc::new(tokio::sync::Notify::new());
 
     let callback = warp::path!("auth" / "callback")
         .and(warp::query::<HashMap<String, String>>())
-        .and(db_filter)
+        .and(warp::any().map(move || db.clone()))
+        .and(warp::any().map(move || state.clone()))
+        .and({
+            let done = done.clone();
+            warp::any().map(move || done.clone())
+        })
         .and_then(handle_callback);
 
-    println!("OAuth callback listening on :8080");
+    let stopped = done.clone();
+    let (bound, server) = warp::serve(callback)
+        .try_bind_with_graceful_shutdown(addr, async move { stopped.notified().await })
+        .map_err(|e| format!("cannot listen on {}: {}", addr, e))?;
 
-    warp::serve(callback)
-        .run(([127, 0, 0, 1], 8080))
-        .await;
+    println!("OAuth callback listening on {}", bound);
+    server.await;
+    println!("🔑 YouTube: authorized, callback server stopped");
+    Ok(())
 }
 
 async fn handle_callback(
     params: HashMap<String, String>,
     db: Arc<DbManager>,
+    expected_state: String,
+    done: Arc<tokio::sync::Notify>,
 ) -> Result<impl warp::Reply, warp::Rejection> {
+    if !state_matches(&params, &expected_state) {
+        eprintln!("🔴 YouTube: callback with a wrong state ignored");
+        return Ok("Authorization failed: invalid state. Restart the studio to try again.");
+    }
+
     let Some(code) = params.get("code") else {
         eprintln!("🔴 YouTube: authorization was not granted");
         return Ok("Authorization was not granted. Restart the studio to try again.");
@@ -125,6 +172,8 @@ async fn handle_callback(
     match result {
         Ok(_) => {
             println!("🔑 YouTube: authorized");
+            // Login done: stop the callback server.
+            done.notify_one();
             Ok("Authorization successful. You can close this tab.")
         }
         Err(e) => {
@@ -149,11 +198,11 @@ async fn pending_login(db: &Arc<DbManager>, code: &str) -> Result<OAuthToken, St
 }
 
 async fn init_youtube_oauth(
-    db: &Arc<DbManager>
+    db: &Arc<DbManager>,
+    client_id: &str,
+    client_secret: &str,
+    state: &str,
 ) -> Result<(), String> {
-    let client_id=  std::env::var("YOUTUBE_CLIENT_ID").unwrap_or_default();
-    let client_secret = std::env::var("YOUTUBE_CLIENT_SECRET").unwrap_or_default();
-
     let auth_token = db.save_oauth_token(&OAuthToken {
         provider: "youtube".to_string(),
         client_id: client_id.to_string(),
@@ -165,30 +214,17 @@ async fn init_youtube_oauth(
         updated_at: chrono::Utc::now().timestamp(),
     })
     .await
-    .map_err(|e| format!("Store YouTube token error: {}", e.to_string()))?;
+    .map_err(|e| format!("Store YouTube token error: {}", e))?;
 
     match auth_token {
         Some(token) => {
-            match &token.auth_code {
-                Some(_) => {}
-                None => {
-                    let url = format!(
-                        "https://accounts.google.com/o/oauth2/v2/auth\
-                        ?client_id={}\
-                        &redirect_uri={}\
-                        &response_type=code\
-                        &scope=https://www.googleapis.com/auth/youtube.upload\
-                        &access_type=offline\
-                        &prompt=consent",
-                        std::env::var("YOUTUBE_CLIENT_ID").unwrap_or_default(),
-                        urlencoding::encode("http://localhost:8080/auth/callback")
-                    );
+            if token.auth_code.is_none() {
+                let url = authorize_url(client_id, state);
 
-                    println!("Authorize YouTube:");
-                    println!("{}", url);
+                println!("Authorize YouTube:");
+                println!("{}", url);
 
-                    let _ = webbrowser::open(&url);
-                }
+                let _ = webbrowser::open(&url);
             }
         }
         None => {
@@ -221,7 +257,7 @@ async fn exchange_youtube_auth_code(
             ("client_secret", oauth_token.client_secret.as_str()),
             ("code", auth_code.as_str()),
             ("grant_type", "authorization_code"),
-            ("redirect_uri", "http://localhost:8080/auth/callback"),
+            ("redirect_uri", REDIRECT_URI),
         ])
         .send()
         .await
@@ -282,8 +318,7 @@ async fn exchange_youtube_auth_code(
         .save_oauth_token(&new_token)
         .await
         .map_err(|e| e.to_string())?
-        .unwrap();
-
+        .ok_or_else(|| "Store YouTube token error: no row returned".to_string())?;
 
     Ok(saved)
 }
@@ -399,8 +434,7 @@ pub async fn refresh_youtube_token(
             "Store YouTube token error: {}",
             e
         ))?
-        .unwrap();
-
+        .ok_or_else(|| "Store YouTube token error: no row returned".to_string())?;
 
     Ok(saved)
     
