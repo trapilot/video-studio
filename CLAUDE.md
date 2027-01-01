@@ -83,4 +83,4 @@ Agents never call HTTP APIs directly. They use `state.services.providers.acquire
 - `vs-architect` (default assignee): receives every task, prepares the task folder (`hub-workspace`, `hub-graph`), investigates, writes the spec, assigns, reviews pull requests at gate G8 and merges with `hub-workspace merge`. Never edits production code.
 - `vs-coder`: implements the spec in that folder and opens the pull request with the G8 evidence.
 - Flow: new task -> `vs-architect` (spec) -> `vs-coder` (pull request) -> `vs-architect` (G8 review) -> merged, or back to `vs-coder` with findings.
-- Skills: `vs-plan-task` (write the spec, split and assign the work; `vs-architect`) and `vs-tdd` (risk tiers, test matrix, checks, G8 evidence; both agents).
+- Skills: `vs-plan-task` (write the spec, split and assign the work; `vs-architect`), `vs-tdd` (risk tiers, test matrix, checks, G8 evidence; both agents) and `vs-handoff` (pass an issue to the next agent by changing its assignee; both agents).

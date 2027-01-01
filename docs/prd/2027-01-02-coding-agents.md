@@ -128,3 +128,10 @@ grep -rnE "vs-(content|engine|media|publishing|reviewer)|\.claude/skills" .ai RE
 ```
 
 Plus a YAML parse of every metadata block and the cross-check of skill names. No Rust changes, so no cargo run is needed.
+
+## Revision: handoff by assignment
+
+- Problem: `vs-coder` finished and named `vs-architect` in a comment, but no run started. In Multica a name in a comment is plain text; a run starts from a `mention://agent/<id>` link or from a change of assignee.
+- Change: new skill `vs-handoff`, used by both agents for every handoff. `vs-coder` returns the issue to the agent that assigned it (from `multica issue timeline`), or to the default assignee `vs-architect` if that was a person.
+- Order: comment, status, then assign as the last action. The agent reads the output of the assign command to confirm that a run started.
+- Check: the importer parses the skill, both agents list it, and the lookup returns the right target for an agent, a person, the agent itself and an issue created with an assignee.
