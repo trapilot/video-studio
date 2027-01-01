@@ -144,11 +144,59 @@ pub struct ApiCredential {
 /// Credentials for `prefix`, in this order: `{P}_KEY` (+ `{P}_ACCOUNT`), then
 /// `{P}_KEY_<n>` (+ `{P}_ACCOUNT_<n>`) by ascending number. Gaps are allowed.
 pub fn credentials_from_vars(
-    _prefix: &str,
-    _vars: &HashMap<String, String>,
-    _requires_account: bool,
+    prefix: &str,
+    vars: &HashMap<String, String>,
+    requires_account: bool,
 ) -> Vec<ApiCredential> {
-    Vec::new()
+    let plain = format!("{}_KEY", prefix);
+    let numbered = format!("{}_KEY_", prefix);
+
+    // (number, variable name): the unsuffixed key sorts first.
+    let mut names: Vec<(Option<u32>, &str)> = vars
+        .keys()
+        .filter_map(|name| {
+            if *name == plain {
+                return Some((None, name.as_str()));
+            }
+            let digits = name.strip_prefix(&numbered)?;
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some((Some(digits.parse::<u32>().ok()?), name.as_str()))
+        })
+        .collect();
+    names.sort();
+
+    let mut out: Vec<ApiCredential> = Vec::new();
+    for (number, key_name) in names {
+        let api_key = vars[key_name].trim().to_string();
+        if api_key.is_empty() {
+            println!("⚠️  [{}] {} is empty, skipped", prefix, key_name);
+            continue;
+        }
+
+        let account_name = match number {
+            None => format!("{}_ACCOUNT", prefix),
+            Some(n) => format!("{}_ACCOUNT_{}", prefix, n),
+        };
+        let account_id = vars
+            .get(&account_name)
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty());
+
+        if requires_account && account_id.is_none() {
+            eprintln!("🔴 [{}] {} is set but {} is missing or empty, key skipped", prefix, key_name, account_name);
+            continue;
+        }
+
+        if out.iter().any(|c| c.api_key == api_key && c.account_id == account_id) {
+            println!("⚠️  [{}] {} repeats an earlier key, skipped", prefix, key_name);
+            continue;
+        }
+
+        out.push(ApiCredential { api_key, account_id });
+    }
+    out
 }
 
 #[derive(Debug)]
@@ -664,43 +712,21 @@ impl ProviderManager {
         prefix: &str,
         requires_account: bool,
     ) {
-        let mut i = 1;
-        let mut loaded = 0;
-        loop {
-            let key_name = format!("{}_KEY_{}", prefix, i);
-            let Ok(api_key) = std::env::var(&key_name) else {
-                break;
-            };
-            i += 1;
+        let vars: HashMap<String, String> = std::env::vars().collect();
+        let credentials = credentials_from_vars(prefix, &vars, requires_account);
+        let loaded = credentials.len();
 
-            // An empty `KEY_n=` line in .env is a placeholder, not a key.
-            let api_key = api_key.trim().to_string();
-            if api_key.is_empty() {
-                println!("⚠️  [{}] {} is empty, skipped", provider, key_name);
-                continue;
-            }
-
-            let account_name = format!("{}_ACCOUNT_{}", prefix, i - 1);
-            let account_id = std::env::var(&account_name)
-                .ok()
-                .map(|a| a.trim().to_string())
-                .filter(|a| !a.is_empty());
-
-            if requires_account && account_id.is_none() {
-                eprintln!("🔴 [{}] {} is set but {} is missing or empty, key skipped", provider, key_name, account_name);
-                continue;
-            }
-
-            self.add_key(
-                provider,
-                config,
-                ApiCredential { api_key, account_id },
-            ).await;
-            loaded += 1;
+        for credential in credentials {
+            self.add_key(provider, config, credential).await;
         }
 
         if loaded == 0 {
-            println!("⚠️  [{}] no usable keys ({}_KEY_1, ...): this provider is disabled", provider, prefix);
+            println!(
+                "⚠️  [{}] no usable keys ({}_KEY or {}_KEY_1, ...): this provider is disabled",
+                provider, prefix, prefix
+            );
+        } else {
+            println!("🔑 [{}] {} key(s) loaded", provider, loaded);
         }
     }
 
