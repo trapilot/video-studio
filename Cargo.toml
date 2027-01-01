@@ -6,7 +6,7 @@ license = "MIT"
 
 [dependencies]
 tokio = { version = "1.35", features = ["full", "time"] }
-reqwest = { version = "0.11", features = ["json", "multipart"] }
+reqwest = { version = "0.11", default-features = false, features = ["json", "multipart", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
 uuid = { version = "1", features = ["v4"] }
 sqlx = { version = "0.9.0", features = [
