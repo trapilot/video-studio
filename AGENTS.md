@@ -33,7 +33,7 @@ Producer -> Planner -> Writer -> Builder -> Renderer -> Publisher -> Cleaner
 
 **Scheduler task** (`start_scheduler`): loops every 30 seconds. If `db.agent_is_busy(Planner)` is false (no Planner job pending or processing) and `db.count_productions_today()` (local day) is below `config.productions_per_day` (3), it calls `db.create_production(profile.id, "Create {profile.format}")` for the active profile (`STUDIO_PROFILE`) and creates the first job: parent `Producer`, agent `Planner`, payload `"Create new production"`. The Producer agent is therefore a placeholder that no job addresses.
 
-**Dispatch loop** (`dispatch`): calls `db.claim_job()`, which atomically moves the oldest pending job (`version = APP_VERSION`, `locked_at IS NULL`, `run_after` empty or past) to `processing`. It looks up the agent entry and calls `AgentPool::try_spawn`. If the pool is full the job goes back with `db.release_job` (retry count untouched). With no job the loop sleeps 5 s, and 1 s between jobs.
+**Dispatch loop** (`dispatch`): builds the list of agents whose pool has a free slot (`AgentPool::has_capacity`). With none it sleeps 1 s. Otherwise it calls `db.claim_job(&free)`, which atomically moves the oldest pending job of one of those agents (`version = APP_VERSION`, `locked_at IS NULL`, `run_after` empty or past) to `processing`, then `AgentPool::try_spawn`. A full pool therefore never holds back the jobs of other agents. If `try_spawn` still fails the job goes back with `db.release_job` (retry count untouched). With no job the loop sleeps 5 s, and 1 s between jobs.
 
 **AgentPool** (`src/agent.rs`): a semaphore of the pool's size. `try_spawn` runs `agent.run(state, job)` in a task. On `Err`:
 
@@ -42,9 +42,9 @@ Producer -> Planner -> Writer -> Builder -> Renderer -> Publisher -> Cleaner
 
 **Recovery**: at startup `main.rs` calls `db.recover_interrupted_jobs()`, which turns every `processing` job back into `pending`.
 
-**Completion**: the Cleaner marks the production `completed`.
+**Completion**: the Cleaner calls `db.complete_production`, which completes its job and marks the production `completed` in one transaction.
 
-**Handoff**: `db.handoff_job(job, next, payload)` inserts a job `{production_id, parent: job.agent, agent: next, payload}` and completes the current job with the payload as its result.
+**Handoff**: `db.handoff_job(job, next, payload)` runs in one transaction: it completes the current job with the payload as its result, only if it is still `processing`, and inserts a job `{production_id, parent: job.agent, agent: next, payload}`. A second handoff of the same job fails and changes nothing. It is the last fallible step of every agent. `retry_job` and `fail_job` also act only on a `processing` job, so a finished job is never put back in the queue.
 
 ### Tables (`migrations/`)
 
@@ -54,6 +54,7 @@ At startup `DbManager` creates the database if it is missing and applies each ne
 |---|---|
 | `productions` | `id`, `profile`, `task`, `topic`, `status` (`pending`/`running`/`completed`/`failed`) |
 | `jobs` | `id`, `production_id`, `agent`, `parent`, `version`, `status`, `payload`, `result`, `retry_count`, `max_retry` (3), `locked_at`, `run_after` |
+| `uploads` | One row per `(production_id, channel)`: `status` (`started`/`uploaded`), `external_id` (the YouTube video id), `error`. Makes publishing at most once |
 | `providers` | reserved, not read by code |
 | `oauth_tokens` | OAuth tokens, `provider` is the primary key (`youtube`) |
 
@@ -152,7 +153,7 @@ At startup `DbManager` creates the database if it is missing and applies each ne
 - **File**: `src/agents/builder.rs`
 - **Purpose**: generate the assets of every shot and compute the timing.
 - **Input**: `Storyboard`
-- **Providers**: Cloudflare Workers AI through `ProviderManager` for images. Speech: at runtime the Builder checks that `./tools/piper/piper` and `./tools/models/en_US-lessac-medium.onnx` both exist. If so it runs local Piper; otherwise it logs that and uses ElevenLabs through the provider manager (`ELEVEN_LABS_KEY_n`, concurrency 2).
+- **Providers**: Cloudflare Workers AI through `ProviderManager` for images. Speech: at runtime the Builder checks that `./tools/piper/piper` and `./tools/models/en_US-lessac-medium.onnx` both exist. If so it runs local Piper; otherwise it logs that and uses ElevenLabs through the provider manager (`ELEVEN_LABS_KEY`, concurrency 2).
 - **Profile usage**: `shot.image_prompt(profile)`; in ElevenLabs mode `profile.character(speaker)` to find the speaker's `voice_id`.
 - **Process** (shots run concurrently, bounded by provider concurrency):
   1. Creates `{output}/shot_N/`.
@@ -210,7 +211,7 @@ At startup `DbManager` creates the database if it is missing and applies each ne
 - **Purpose**: upload the finished video.
 - **Input**: `FinalCut`
 - **Profile usage**: `publish.youtube_category`, `publish.tags`, `publish.description`, `publish.made_for_kids`.
-- **Process**: builds a YouTube config from the profile and a TikTok config, then `UploaderManager::upload_all` runs the registered uploaders concurrently. Only YouTube is registered (`main.rs`), so TikTok is skipped. The YouTube uploader gets a token with `oauth::get_youtube_token` (refreshing it when it expires within 5 minutes), sanitizes the title (no `<` or `>`, at most 100 characters, `Untitled` if empty) and uploads with `privacyStatus: "public"`. If no uploader succeeded the agent returns an error (retry). Per-channel errors are recorded in the output.
+- **Process**: builds a YouTube config from the profile and a TikTok config, then `UploaderManager::upload_all` runs the registered uploaders concurrently. Only YouTube is registered (`main.rs`), so TikTok is skipped. The YouTube uploader gets a token with `oauth::get_youtube_token` (refreshing it when it expires within 5 minutes), sanitizes the title (no `<` or `>`, at most 100 characters, `Untitled` if empty) and uploads with `privacyStatus: "public"`. Each channel first claims its row in `uploads` (`db.begin_upload`), so a production is published **at most once** per channel: a retry after a published upload only logs "already published", and a retry after an upload whose result is unknown (timeout, lost connection) fails with a message asking the operator to check the channel and delete the row to upload again. An upload that was certainly refused (HTTP error, not connected) removes its row and can be retried. The YouTube video id is stored in `uploads.external_id`. If no uploader succeeded the agent returns an error (retry). Per-channel errors are recorded in the output. `handoff_job` to the Cleaner is the last step.
 - **Output**: `DistributionReport`
 
 ```json
@@ -233,9 +234,9 @@ At startup `DbManager` creates the database if it is missing and applies each ne
 
 | Provider | Client | Use | Keys (env) | Concurrency |
 |---|---|---|---|---|
-| `Gemini` | `providers/gemini.rs` | `ProviderRequest::Script` | `GEMINI_KEY_n` | 2 |
-| `CFWorker` | `providers/cf_worker.rs` | `ProviderRequest::Image` | `CF_WORKER_KEY_n` + `CF_WORKER_ACCOUNT_n` | 10 |
-| `ElevenLabs` | `providers/eleven_labs.rs` | `ProviderRequest::Audio` (speech fallback when Piper is not installed) | `ELEVEN_LABS_KEY_n` | 2 |
+| `Gemini` | `providers/gemini.rs` | `ProviderRequest::Script` | `GEMINI_KEY` (and `GEMINI_KEY_n`) | 2 |
+| `CFWorker` | `providers/cf_worker.rs` | `ProviderRequest::Image` | `CF_WORKER_KEY` + `CF_WORKER_ACCOUNT` (and `_n`) | 10 |
+| `ElevenLabs` | `providers/eleven_labs.rs` | `ProviderRequest::Audio` (speech fallback when Piper is not installed) | `ELEVEN_LABS_KEY` (and `ELEVEN_LABS_KEY_n`) | 2 |
 
 Agents use `manager.acquire(&Provider::X)` then `guard.call(request)`. `acquire` returns `None` for an unregistered provider, a provider with no keys or an open circuit; it waits when the concurrency limit is reached or all keys are blocked. `call` uses the key `acquire` picked and, on a quota error (`RequestExceeded`), blocks that key for `retry_after` and tries the next one. Errors are mapped to `ProviderError`. Keys are never logged and never put in URLs (Gemini uses the `x-goog-api-key` header).
 
