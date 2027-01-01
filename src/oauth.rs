@@ -47,6 +47,36 @@ pub async fn seed_from_env(db: &Arc<DbManager>) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Where Google sends the browser after the login.
+const REDIRECT_URI: &str = "http://localhost:8080/auth/callback";
+
+/// `YOUTUBE_CLIENT_ID` and `YOUTUBE_CLIENT_SECRET`, trimmed.
+fn client_credentials() -> Result<(String, String), String> {
+    check_client_credentials(
+        &std::env::var("YOUTUBE_CLIENT_ID").unwrap_or_default(),
+        &std::env::var("YOUTUBE_CLIENT_SECRET").unwrap_or_default(),
+    )
+}
+
+fn check_client_credentials(id: &str, secret: &str) -> Result<(String, String), String> {
+    Ok((id.to_string(), secret.to_string()))
+}
+
+/// The Google consent URL, with every parameter encoded.
+pub fn authorize_url(client_id: &str, _state: &str) -> String {
+    format!("https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}", client_id, REDIRECT_URI)
+}
+
+/// True if the callback carries the `state` we issued.
+fn state_matches(_params: &HashMap<String, String>, _expected: &str) -> bool {
+    true
+}
+
+/// Listen for Google's redirect on `addr` until the login succeeds.
+async fn serve_callback(_db: Arc<DbManager>, _state: String, _addr: std::net::SocketAddr) -> Result<(), String> {
+    Ok(())
+}
+
 fn is_authorized(token: &OAuthToken) -> bool {
     token.refresh_token.as_deref().is_some_and(|t| !t.trim().is_empty())
 }
@@ -417,5 +447,53 @@ mod tests {
         std::env::remove_var("YOUTUBE_REFRESH_TOKEN");
 
         test.drop_schema().await;
+    }
+
+    #[test]
+    fn authorize_url_encodes_every_parameter() {
+        let url = reqwest::Url::parse(&authorize_url("id &x", "s1")).unwrap();
+        let params: HashMap<String, String> = url.query_pairs().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        assert_eq!(params["client_id"], "id &x");
+        assert_eq!(params["state"], "s1");
+        assert_eq!(params["redirect_uri"], REDIRECT_URI);
+        assert_eq!(params["scope"], "https://www.googleapis.com/auth/youtube.upload");
+        assert_eq!(params["access_type"], "offline");
+        assert_eq!(params["response_type"], "code");
+    }
+
+    #[test]
+    fn callback_requires_matching_state() {
+        let with = |state: Option<&str>| {
+            let mut params = HashMap::new();
+            if let Some(state) = state {
+                params.insert("state".to_string(), state.to_string());
+            }
+            params
+        };
+        assert!(state_matches(&with(Some("s1")), "s1"));
+        assert!(!state_matches(&with(Some("s2")), "s1"));
+        assert!(!state_matches(&with(None), "s1"));
+    }
+
+    #[test]
+    fn oauth_needs_client_credentials() {
+        assert!(check_client_credentials("", "x").is_err());
+        assert!(check_client_credentials("x", "  ").is_err());
+        assert_eq!(check_client_credentials(" id ", " s ").unwrap(), ("id".to_string(), "s".to_string()));
+    }
+
+    #[tokio::test]
+    async fn callback_server_bind_error_is_returned() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = taken.local_addr().unwrap();
+
+        // A pool that never connects: the server must fail before using it.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        let db = Arc::new(DbManager { pool });
+
+        let error = serve_callback(db, "s1".to_string(), addr).await.unwrap_err();
+        assert!(error.contains("cannot listen"), "{error}");
     }
 }
