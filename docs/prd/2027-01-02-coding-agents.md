@@ -6,6 +6,14 @@ Supersedes the agent table of Part B in `2027-01-01-postgres-and-ai-folder.md`.
 
 On the user's decision, the ten existing skills are deleted because they describe the pipeline and are not needed now. Only `vs-plan-task` remains, used by `vs-architect`; `vs-coder` has no skill. Both agents rely on `CLAUDE.md` and `AGENTS.md` for conventions, contracts and checks. Where the text below keeps, rewords or lists those ten skills, or moves rules into them, this section wins.
 
+## Revision: hub commands, G8 and merging
+
+On the user's request, `vs-architect` also owns the task workspaces (`hub-workspace`, `hub-graph`), the G8 review of pull requests and merging through `hub-workspace merge` once G8 passed. This replaces the rule below that merging needs the user's OK. `vs-coder` works in the prepared task folder and delivers a pull request with the G8 evidence. `.gitignore` excludes the graph folders.
+
+## Revision: TDD standard of the coder
+
+On the user's request, `vs-coder` works by risk tier and test matrix and delivers complete G8 evidence. A new skill, `vs-tdd`, used by both agents, defines the tiers, the matrix, the invariants, the final checks and the evidence block. `vs-architect` sets tier and matrix in the spec. Statements that `vs-coder` has no skill or that only `vs-plan-task` exists are replaced by this.
+
 ## Goal and background
 
 `.ai/agents` and `.ai/skills` are imported into Multica. They describe the agents that **develop this repository** (plan, code, debug, refactor) and the skills those agents use. They are not the runtime pipeline agents (Planner, Writer, Builder, ...), which are Rust code in `src/agents/`.

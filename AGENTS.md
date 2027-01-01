@@ -46,7 +46,9 @@ Producer -> Planner -> Writer -> Builder -> Renderer -> Publisher -> Cleaner
 
 **Handoff**: `db.handoff_job(job, next, payload)` inserts a job `{production_id, parent: job.agent, agent: next, payload}` and completes the current job with the payload as its result.
 
-### Tables (`migrations/schema_01.sql`)
+### Tables (`migrations/`)
+
+At startup `DbManager` creates the database if it is missing and applies each new migration once (tracked in `_sqlx_migrations`). To change the schema, add `migrations/NNNN_name.sql`; never edit or delete an applied one.
 
 | Table | Holds |
 |---|---|

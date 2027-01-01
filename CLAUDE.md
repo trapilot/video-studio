@@ -10,12 +10,12 @@ cargo check                  # fast type-check (use after every edit)
 cargo clippy                 # lints
 cargo test                   # unit tests
 cargo test renders -- --ignored   # real FFmpeg render on generated assets (no API calls)
-TEST_DATABASE_URL=postgres://... cargo test postgres -- --ignored   # database tests, needs a PostgreSQL server
+TEST_DATABASE_URL=postgres://... cargo test postgres -- --ignored   # database tests, needs a PostgreSQL server and a role with CREATEDB
 STUDIO_PROFILE=<id> cargo run   # scheduler + agents, runs forever
 ```
 
 - Do not `cargo run` without asking: it calls paid APIs, may open an OAuth browser flow on :8080 and uploads videos publicly to YouTube.
-- Requires `ffmpeg` and `ffprobe` on PATH, a PostgreSQL database (`createdb video_studio`) and a `.env` copied from `.env.example` with `DATABASE_URL` set.
+- Requires `ffmpeg` and `ffprobe` on PATH, a PostgreSQL server (the database is created on first start if the role has `CREATEDB`, otherwise run `createdb` once) and a `.env` copied from `.env.example` with `DATABASE_URL` set.
 - Speech: local Piper in `tools/` (gitignored) if present, otherwise ElevenLabs (`ELEVEN_LABS_KEY_n`).
 - No minimum Rust version is pinned; use a recent stable toolchain.
 - Verify with `cargo check` and `cargo test`.
@@ -31,7 +31,7 @@ STUDIO_PROFILE=<id> cargo run   # scheduler + agents, runs forever
 | Payloads, `Motion`, `Transition`, `Position`, `Storyboard::from_llm_json`, `Shot::image_prompt` | `src/entities/storyboard.rs` |
 | Profiles (`StudioProfile`, `PROFILES`) | `src/entities/profile.rs` |
 | Characters (TOML loading, validation, `describe`) | `src/entities/character.rs`, data in `data/characters/` |
-| Queue, productions, topics, OAuth tokens | `src/db.rs`, `migrations/schema_01.sql` |
+| Queue, productions, topics, OAuth tokens | `src/db.rs`, `migrations/` |
 | `Job`, `Production`, statuses, `OAuthToken` | `src/models/` |
 | Provider manager (keys, round-robin, limits) | `src/provider.rs` |
 | Provider clients | `src/providers/{gemini,cf_worker,eleven_labs}.rs` |
@@ -56,7 +56,7 @@ Agents never call HTTP APIs directly. They use `state.services.providers.acquire
 - Startup: `recover_interrupted_jobs` requeues jobs left `processing`.
 - The Cleaner marks the production `completed`.
 - `APP_VERSION` (`src/db.rs`) filters which jobs are claimed and counted busy. Bump it after an incompatible payload change so old jobs are ignored.
-- The schema (`migrations/schema_01.sql`) is applied at every startup and must stay idempotent; it never alters an existing table. The project is not deployed, so change the schema by editing `schema_01.sql`, then dropping and recreating your local database.
+- At startup the database is created if missing and pending files of `migrations/` are applied once each, in order. To change the schema, add `migrations/NNNN_name.sql` with the next number (LF endings). Never edit or delete an applied migration: startup stops with an error.
 - New fields on payload structs should be `Option<T>` or `#[serde(default)]` so queued jobs still decode.
 - Assets are idempotent: Builder skips existing `shot_N/image.png` and `audio.wav`; Renderer skips existing `shot_N/video.mp4` and `final_video.mp4`. Delete them to force regeneration.
 - Output path: `./output/{YYYYMMDD}/{production_id}/` (`db.production_output_path`, dated by the production's creation, local time). The Cleaner deletes intermediates after publishing unless `cleanup.keep_intermediates`.
@@ -80,7 +80,7 @@ Agents never call HTTP APIs directly. They use `state.services.providers.acquire
 
 `.ai/agents` and `.ai/skills` are imported into Multica. They define the agents that develop this repository and their skills. They are not the runtime pipeline agents (Planner, Writer, ...) in `src/agents/`.
 
-- `vs-architect` (default assignee): receives every task, investigates, writes the spec, assigns and reviews. Never edits production code.
-- `vs-coder`: implements the spec and reports evidence.
-- Flow: new task -> `vs-architect` (spec) -> `vs-coder` (implementation) -> `vs-architect` (review) -> done, or back to `vs-coder` with findings.
-- Skill: `vs-plan-task` (write the spec, split and assign the work), used by `vs-architect`. `vs-coder` has no skill yet and follows this file and `AGENTS.md`.
+- `vs-architect` (default assignee): receives every task, prepares the task folder (`hub-workspace`, `hub-graph`), investigates, writes the spec, assigns, reviews pull requests at gate G8 and merges with `hub-workspace merge`. Never edits production code.
+- `vs-coder`: implements the spec in that folder and opens the pull request with the G8 evidence.
+- Flow: new task -> `vs-architect` (spec) -> `vs-coder` (pull request) -> `vs-architect` (G8 review) -> merged, or back to `vs-coder` with findings.
+- Skills: `vs-plan-task` (write the spec, split and assign the work; `vs-architect`) and `vs-tdd` (risk tiers, test matrix, checks, G8 evidence; both agents).

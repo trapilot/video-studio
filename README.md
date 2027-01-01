@@ -169,7 +169,7 @@ Run it with `STUDIO_PROFILE=product_promo cargo run`.
 
 - **Rust**, a recent stable toolchain (edition 2021; no minimum version is pinned in `Cargo.toml`).
 - **FFmpeg and ffprobe** on `PATH`.
-- **PostgreSQL** (tested with 16), a running server and an empty database: `createdb video_studio`.
+- **PostgreSQL** (tested with 16), a running server. The studio creates its database on first start if the role has `CREATEDB`; otherwise run `createdb video_studio` once.
 - **Speech engine**, one of:
   - **Piper** (optional, free, local). Install it in `tools/`; if it is present the Builder uses it. Otherwise set `ELEVEN_LABS_KEY_1` and the Builder falls back to ElevenLabs.
   - **ElevenLabs** (paid/quota-limited): set `ELEVEN_LABS_KEY_1` (and more keys if you have them).
@@ -182,7 +182,6 @@ Run it with `STUDIO_PROFILE=product_promo cargo run`.
 ### Run
 
 ```bash
-createdb video_studio    # once; the studio creates the tables itself
 cp .env.example .env     # then set DATABASE_URL and the keys, see Configuration
 cargo check
 cargo test
@@ -307,9 +306,10 @@ output/
 ```text
 .
 ├── Cargo.toml
+├── build.rs                     # rebuilds when a migration is added
 ├── .env.example
 ├── migrations/
-│   └── schema_01.sql            # productions, jobs, providers, oauth_tokens
+│   └── 0001_schema.sql          # productions, jobs, providers, oauth_tokens
 ├── data/characters/
 │   ├── README.md                # character file reference
 │   └── kids_edu/*.toml          # cast of the kids_edu profile
@@ -339,7 +339,9 @@ output/
 
 ### The database
 
-PostgreSQL, given by `DATABASE_URL`. Create the database once with `createdb video_studio`. The schema is in `migrations/schema_01.sql` and is applied **at every startup**. It only creates what is missing and never alters an existing table. The project is not deployed yet, so to change the schema, edit `schema_01.sql`, then drop and recreate your local database (`dropdb video_studio`, `createdb video_studio`). This also deletes the stored YouTube login.
+PostgreSQL, given by `DATABASE_URL`. If the database does not exist, the studio creates it (UTF8) on first start; the role needs `CREATEDB` for that, otherwise run `createdb video_studio` once. The server and the role are never created for you, and a mistyped database name creates a new, empty database (the log says `Created database`).
+
+The schema is the migrations in `migrations/`. **At every startup** the pending ones are applied in order, once each, and recorded in the `_sqlx_migrations` table. To change the schema, add `migrations/NNNN_name.sql` with the next number. Never edit or delete a migration that was already applied: startup stops with an error. A failing migration is rolled back and stops startup. Each one runs in a transaction unless its file starts with `-- no-transaction`.
 
 Run **one studio per database**: at startup it requeues every `processing` job, so a second instance would run the first one's jobs again and could upload a video twice.
 
@@ -355,7 +357,7 @@ cargo test renders -- --ignored    # real FFmpeg render on generated assets, no 
 TEST_DATABASE_URL=postgres://user:password@localhost:5432/video_studio_test cargo test postgres -- --ignored    # database tests
 ```
 
-Tests need `ffmpeg` and `ffprobe` on `PATH` only for the ignored render test. The database tests need a PostgreSQL server in `TEST_DATABASE_URL` (never `DATABASE_URL`) and a role that may create schemas: each test works in its own schema and drops it at the end. A plain `cargo test` reports them as ignored. No test calls a paid API or uploads.
+Tests need `ffmpeg` and `ffprobe` on `PATH` only for the ignored render test. The database tests need a PostgreSQL server in `TEST_DATABASE_URL` (never `DATABASE_URL`) and a role that may create schemas and databases (`CREATEDB`): each test works in its own schema or temporary database and drops it at the end. A plain `cargo test` reports them as ignored. No test calls a paid API or uploads.
 
 Do not use `cargo run` to test: it spends credits and uploads publicly.
 

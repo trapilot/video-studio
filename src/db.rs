@@ -1,5 +1,5 @@
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 
 use crate::agent;
 use crate::models::*;
@@ -7,12 +7,48 @@ use crate::models::*;
 
 pub const APP_VERSION: i32 = 1;
 
-/// Advisory lock key that serializes schema creation.
-const SCHEMA_LOCK_ID: i64 = 0x5644_5354_5544_494F;
+/// The files of `./migrations`, embedded in the binary. Applied ones must never change.
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!();
 
 /// Delay before retry number `retry_count + 1`: 60 s doubling, capped at 1 h.
 pub fn retry_delay_secs(retry_count: i64) -> i64 {
     (60_i64 << retry_count.clamp(0, 6)).min(3600)
+}
+
+async fn connect_pool(options: PgConnectOptions) -> Result<PgPool, sqlx::Error> {
+    PgPoolOptions::new()
+        .max_connections(10)
+        .connect_with(options)
+        .await
+}
+
+/// Whether the server rejected a request with one of these SQLSTATE codes.
+fn has_code(error: &sqlx::Error, codes: &[&str]) -> bool {
+    error
+        .as_database_error()
+        .and_then(|e| e.code())
+        .is_some_and(|code| codes.contains(&code.as_ref()))
+}
+
+/// Create the database `options` point to, from the `postgres` maintenance database.
+async fn create_database(options: &PgConnectOptions) -> Result<(), sqlx::Error> {
+    // PostgreSQL defaults the database name to the user name.
+    let name = options.get_database().unwrap_or(options.get_username());
+    // UTF8 is explicit: a Windows cluster may default to WIN1252, which cannot
+    // store Vietnamese names.
+    let sql = format!(
+        "CREATE DATABASE \"{}\" ENCODING 'UTF8' TEMPLATE template0",
+        name.replace('"', "\"\"")
+    );
+
+    let mut conn = PgConnection::connect_with(&options.clone().database("postgres")).await?;
+    match sqlx::raw_sql(AssertSqlSafe(sql)).execute(&mut conn).await {
+        Ok(_) => println!("🗄️  [Database] Created database {}", name),
+        // Another instance created it first (duplicate_database, unique_violation).
+        Err(e) if has_code(&e, &["42P04", "23505"]) => {}
+        Err(e) => return Err(e),
+    }
+    conn.close().await
 }
 
 #[derive(Clone)]
@@ -24,28 +60,18 @@ impl DbManager {
         Self::with_options(db_url.parse::<PgConnectOptions>()?).await
     }
 
-    /// Connect and apply the schema. Its statements are idempotent.
+    /// Connect, creating the database when it is missing, and apply pending migrations.
     async fn with_options(options: PgConnectOptions) -> Result<Self, sqlx::Error> {
-        let pool = PgPoolOptions::new()
-            .max_connections(10)
-            .connect_with(options)
-            .await?;
-
-        // Concurrent `CREATE ... IF NOT EXISTS` can fail, so take a lock that
-        // is held until the transaction ends.
-        let mut tx = pool.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(SCHEMA_LOCK_ID)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::raw_sql(include_str!("../migrations/schema_01.sql"))
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-
-        // let now_date = chrono::Utc::now().date_naive();
-        // let schema01_date = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
-        // if now_date <= schema01_date {}
+        // Connect first: a role without access to the `postgres` database
+        // still works when the database already exists.
+        let pool = match connect_pool(options.clone()).await {
+            Err(e) if has_code(&e, &["3D000"]) => {
+                create_database(&options).await?;
+                connect_pool(options).await?
+            }
+            other => other?,
+        };
+        MIGRATOR.run(&pool).await?;
 
         Ok(Self { pool })
     }
@@ -523,11 +549,16 @@ pub mod test_support {
         schema: String,
     }
 
+    /// Connect options of the test server.
+    pub fn server_options() -> PgConnectOptions {
+        let url = std::env::var("TEST_DATABASE_URL")
+            .expect("set TEST_DATABASE_URL to run the PostgreSQL tests");
+        url.parse().expect("invalid TEST_DATABASE_URL")
+    }
+
     impl TestDb {
         pub async fn new() -> Self {
-            let url = std::env::var("TEST_DATABASE_URL")
-                .expect("set TEST_DATABASE_URL to run the PostgreSQL tests");
-            let server: PgConnectOptions = url.parse().expect("invalid TEST_DATABASE_URL");
+            let server = server_options();
             let schema = format!("video_studio_test_{}", uuid::Uuid::new_v4().simple());
 
             run(&server, format!("CREATE SCHEMA {}", schema)).await;
@@ -543,7 +574,7 @@ pub mod test_support {
         }
     }
 
-    async fn run(server: &PgConnectOptions, sql: String) {
+    pub async fn run(server: &PgConnectOptions, sql: String) {
         let mut conn = PgConnection::connect_with(server).await.unwrap();
         sqlx::raw_sql(AssertSqlSafe(sql)).execute(&mut conn).await.unwrap();
         conn.close().await.unwrap();
@@ -553,7 +584,27 @@ pub mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::test_support::TestDb;
+    use super::test_support::{run, server_options, TestDb};
+
+    /// Options for a database that does not exist yet. The quote and the
+    /// uppercase letter in its name only survive correct quoting.
+    fn missing_database() -> (PgConnectOptions, String) {
+        let name = format!("video_studio_T\"{}", uuid::Uuid::new_v4().simple());
+        (server_options().database(&name), name)
+    }
+
+    async fn drop_database(name: &str) {
+        let sql = format!("DROP DATABASE \"{}\" WITH (FORCE)", name.replace('"', "\"\""));
+        run(&server_options(), sql).await;
+    }
+
+    async fn applied_migrations(db: &DbManager) -> usize {
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        count as usize
+    }
 
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL"]
@@ -634,8 +685,88 @@ mod tests {
 
         let again = DbManager::with_options(test.options.clone()).await.unwrap();
         assert_eq!(again.get_production_profile(&production).await.unwrap().as_deref(), Some("kids_edu"));
+        assert_eq!(applied_migrations(&again).await, MIGRATOR.iter().count());
 
         again.pool.close().await;
+        test.drop_schema().await;
+    }
+
+    #[test]
+    fn migrations_are_numbered_and_lf() {
+        let migrations: Vec<_> = MIGRATOR.iter().collect();
+        assert!(!migrations.is_empty());
+        assert!(migrations.windows(2).all(|pair| pair[0].version < pair[1].version));
+        for migration in migrations {
+            assert!(!migration.sql.as_str().contains('\r'), "CRLF in migration {}", migration.version);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_creates_missing_database() {
+        let (options, name) = missing_database();
+
+        let db = DbManager::with_options(options.clone()).await.unwrap();
+        let encoding: String = sqlx::query_scalar("SELECT current_setting('server_encoding')")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(encoding, "UTF8");
+        let production = db.create_production("kids_edu", "t".into()).await.unwrap();
+
+        let again = DbManager::with_options(options).await.unwrap();
+        assert_eq!(again.get_production_profile(&production).await.unwrap().as_deref(), Some("kids_edu"));
+
+        again.pool.close().await;
+        db.pool.close().await;
+        drop_database(&name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_concurrent_first_start() {
+        let (options, name) = missing_database();
+
+        let results = futures::future::join_all((0..5).map(|_| DbManager::with_options(options.clone()))).await;
+        for result in results {
+            let db = result.unwrap();
+            assert_eq!(applied_migrations(&db).await, MIGRATOR.iter().count());
+            db.pool.close().await;
+        }
+
+        drop_database(&name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_adopts_untracked_database() {
+        let test = TestDb::new().await;
+        let production = test.db.create_production("kids_edu", "t".into()).await.unwrap();
+        sqlx::query("DROP TABLE _sqlx_migrations").execute(&test.db.pool).await.unwrap();
+
+        let again = DbManager::with_options(test.options.clone()).await.unwrap();
+        assert_eq!(again.get_production_profile(&production).await.unwrap().as_deref(), Some("kids_edu"));
+        assert_eq!(applied_migrations(&again).await, MIGRATOR.iter().count());
+
+        again.pool.close().await;
+        test.drop_schema().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_changed_migration_is_refused() {
+        let test = TestDb::new().await;
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = decode('00', 'hex') WHERE version = 1")
+            .execute(&test.db.pool)
+            .await
+            .unwrap();
+
+        let error = DbManager::with_options(test.options.clone()).await.err().expect("startup must fail");
+        assert!(
+            matches!(&error, sqlx::Error::Migrate(e) if matches!(**e, sqlx::migrate::MigrateError::VersionMismatch(1))),
+            "{error}"
+        );
+
         test.drop_schema().await;
     }
 
