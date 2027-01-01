@@ -381,21 +381,85 @@ impl DbManager {
         Ok(result.rows_affected())
     }
 
-    pub async fn begin_upload(&self, _production_id: &str, _channel: &str) -> Result<UploadClaim, sqlx::Error> {
-        Ok(UploadClaim::Fresh)
+    /// Claim the right to upload `production_id` to `channel`. The primary key of
+    /// `uploads` makes concurrent callers safe: exactly one gets `Fresh`.
+    pub async fn begin_upload(&self, production_id: &str, channel: &str) -> Result<UploadClaim, sqlx::Error> {
+        let now = chrono::Utc::now().timestamp();
+
+        // The row can vanish between the insert and the read (`abandon_upload` of a
+        // concurrent attempt), so look twice before giving up.
+        for _ in 0..3 {
+            let inserted = sqlx::query(
+                r#"
+                INSERT INTO uploads (production_id, channel, status, created_at, updated_at)
+                VALUES ($1, $2, 'started', $3, $3)
+                ON CONFLICT (production_id, channel) DO NOTHING
+                "#,
+            )
+            .bind(production_id)
+            .bind(channel)
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
+
+            if inserted.rows_affected() == 1 {
+                return Ok(UploadClaim::Fresh);
+            }
+
+            let row: Option<(String, Option<String>)> = sqlx::query_as(
+                "SELECT status, external_id FROM uploads WHERE production_id = $1 AND channel = $2",
+            )
+            .bind(production_id)
+            .bind(channel)
+            .fetch_optional(&self.pool)
+            .await?;
+
+            match row {
+                Some((status, external_id)) if status == "uploaded" => return Ok(UploadClaim::Uploaded(external_id)),
+                Some(_) => return Ok(UploadClaim::Unknown),
+                None => continue,
+            }
+        }
+        Ok(UploadClaim::Unknown)
     }
 
-    pub async fn finish_upload(&self, _production_id: &str, _channel: &str, _external_id: Option<&str>) -> Result<(), sqlx::Error> {
+    /// Record that the channel stored the video, with its id if it returned one.
+    pub async fn finish_upload(&self, production_id: &str, channel: &str, external_id: Option<&str>) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            r#"
+            UPDATE uploads
+            SET status = 'uploaded', external_id = $3, error = NULL, updated_at = $4
+            WHERE production_id = $1 AND channel = $2
+            "#,
+        )
+        .bind(production_id)
+        .bind(channel)
+        .bind(external_id)
+        .bind(chrono::Utc::now().timestamp())
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
     /// Only for attempts that certainly did not publish: deletes a `started` row.
-    pub async fn abandon_upload(&self, _production_id: &str, _channel: &str) -> Result<(), sqlx::Error> {
+    pub async fn abandon_upload(&self, production_id: &str, channel: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM uploads WHERE production_id = $1 AND channel = $2 AND status = 'started'")
+            .bind(production_id)
+            .bind(channel)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
     /// Keeps the `started` row and stores why the outcome is unknown.
-    pub async fn mark_upload_unknown(&self, _production_id: &str, _channel: &str, _error: &str) -> Result<(), sqlx::Error> {
+    pub async fn mark_upload_unknown(&self, production_id: &str, channel: &str, error: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE uploads SET error = $3, updated_at = $4 WHERE production_id = $1 AND channel = $2")
+            .bind(production_id)
+            .bind(channel)
+            .bind(error)
+            .bind(chrono::Utc::now().timestamp())
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 

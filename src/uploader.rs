@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use strum_macros::{Display, EnumString};
 
-use crate::db::DbManager;
+use crate::db::{DbManager, UploadClaim};
 
 
 #[derive(Debug, Clone, Display, EnumString, Serialize, Deserialize, Eq, PartialEq, Hash)]
@@ -88,10 +88,12 @@ impl UploaderManager {
         map.insert(uploader.channel(), uploader);
     }
 
+    /// Upload to every registered channel in `configs`, at most once per
+    /// production and channel (see the `uploads` table).
     pub async fn upload_all(
         &self,
         db: &Arc<DbManager>,
-        _production_id: &str,
+        production_id: &str,
         path: &str,
         title: &str,
         configs: HashMap<Channel, ChannelConfig>
@@ -103,13 +105,12 @@ impl UploaderManager {
             if let Some(uploader) = map.get(&channel) {
                 let up = uploader.clone();
                 let db = db.clone();
+                let id = production_id.to_string();
                 let p = path.to_string();
                 let t = title.to_string();
-                
+
                 tasks.push(tokio::spawn(async move {
-                    let result = up.upload(&db, &p, &t, config).await.map(|_| ()).map_err(|e| match e {
-                        UploadError::Rejected(m) | UploadError::Uncertain(m) => m,
-                    });
+                    let result = upload_once(up.as_ref(), &db, &id, &p, &t, config).await;
                     (channel, result)
                 }));
             }
@@ -118,8 +119,57 @@ impl UploaderManager {
         futures::future::join_all(tasks)
             .await
             .into_iter()
-            .filter_map(Result::ok) // Bỏ qua lỗi spawn task
+            .filter_map(Result::ok) // a panicked task has no result to report
             .collect()
+    }
+}
+
+/// One channel: claim the upload, call the channel, record the outcome.
+async fn upload_once(
+    uploader: &dyn Uploader,
+    db: &Arc<DbManager>,
+    production_id: &str,
+    path: &str,
+    title: &str,
+    config: ChannelConfig,
+) -> Result<(), String> {
+    let channel = uploader.channel().to_string();
+
+    match db.begin_upload(production_id, &channel).await {
+        Err(e) => Err(format!("{}: upload ledger error: {}", channel, e)),
+        Ok(UploadClaim::Uploaded(_)) => {
+            println!("📤 [Publisher] {}: already published", channel);
+            Ok(())
+        }
+        Ok(UploadClaim::Unknown) => Err(format!(
+            "{}: an earlier upload of production {} may have been published; check the channel, then delete its row in uploads to upload again",
+            channel, production_id
+        )),
+        Ok(UploadClaim::Fresh) => match uploader.upload(db, path, title, config).await {
+            Ok(external_id) => {
+                db.finish_upload(production_id, &channel, external_id.as_deref())
+                    .await
+                    .map_err(|e| format!("{}: published but the ledger was not updated: {}", channel, e))?;
+                println!("📤 [Publisher] {}: published {}", channel, external_id.as_deref().unwrap_or("(no id)"));
+                Ok(())
+            }
+            Err(UploadError::Rejected(e)) => {
+                if let Err(db_error) = db.abandon_upload(production_id, &channel).await {
+                    // The row stays `started`: a retry will not upload again.
+                    eprintln!("🔴 [Publisher] {}: cannot clear the ledger row: {}", channel, db_error);
+                }
+                Err(e)
+            }
+            Err(UploadError::Uncertain(e)) => {
+                if let Err(db_error) = db.mark_upload_unknown(production_id, &channel, &e).await {
+                    eprintln!("🔴 [Publisher] {}: cannot note the error in the ledger: {}", channel, db_error);
+                }
+                Err(format!(
+                    "{}: upload outcome unknown ({}); the video may have been published, so it is not retried automatically",
+                    channel, e
+                ))
+            }
+        },
     }
 }
 

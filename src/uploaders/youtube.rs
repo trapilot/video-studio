@@ -42,8 +42,6 @@ impl Uploader for YoutubeUploader {
             &access_token,
         )
         .await
-        .map(|_| None)
-        .map_err(UploadError::Rejected)
     }
 }
 
@@ -54,7 +52,7 @@ impl YoutubeUploader {
         title: &str,
         config: &ChannelConfig,
         access_token: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, UploadError> {
         let metadata = match config {
             ChannelConfig::Youtube {
                 category_id,
@@ -74,14 +72,14 @@ impl YoutubeUploader {
                     "selfDeclaredMadeForKids": made_for_kids
                 }
             }),
-            _ => return Err("Youtube config incorrect".to_string()),
+            _ => return Err(UploadError::Rejected("Youtube config incorrect".to_string())),
         };
 
         let video_bytes = tokio::fs::read(video_path)
             .await
-            .map_err(|e| format!("read {}: {}", video_path, e))?;
+            .map_err(|e| UploadError::Rejected(format!("read {}: {}", video_path, e)))?;
         if video_bytes.is_empty() {
-            return Err(format!("{} is empty", video_path));
+            return Err(UploadError::Rejected(format!("{} is empty", video_path)));
         }
 
         let boundary = "foo_bar_baz";
@@ -113,17 +111,24 @@ impl YoutubeUploader {
             .body(full_body)
             .send()
             .await
-            .map_err(|e| format!("YouTube upload failed: {}", e.without_url()))?;
+            .map_err(|e| {
+                let connect_failed = e.is_connect();
+                let message = format!("YouTube upload failed: {}", e.without_url());
+                // Not connected: nothing was sent. Anything else may have reached YouTube.
+                if connect_failed { UploadError::Rejected(message) } else { UploadError::Uncertain(message) }
+            })?;
 
-        let status = res.status();
-        let text = res.text().await.map_err(|e| e.to_string())?;
+        let status = res.status().as_u16();
+        // The video is stored once the status is 2xx; an unreadable body only loses the id.
+        let body = res.text().await.unwrap_or_default();
 
-        if status.is_success() {
-            println!("Youtube Upload OK!");
-            Ok(())
+        let id = read_upload_answer(status, &body)?;
+        if let Some(id) = &id {
+            println!("Youtube Upload OK! https://youtube.com/shorts/{}", id);
         } else {
-            Err(format!("upload failed: {status}, body: {text}"))
+            println!("Youtube Upload OK!");
         }
+        Ok(id)
     }
 }
 
@@ -131,8 +136,15 @@ impl YoutubeUploader {
 const YOUTUBE_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
 
 /// Classify YouTube's answer to the upload request.
-fn read_upload_answer(_status: u16, _body: &str) -> Result<Option<String>, UploadError> {
-    Ok(None)
+fn read_upload_answer(status: u16, body: &str) -> Result<Option<String>, UploadError> {
+    if (200..300).contains(&status) {
+        let id = serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| v["id"].as_str().map(str::to_string));
+        Ok(id)
+    } else {
+        Err(UploadError::Rejected(format!("upload failed: {}, body: {}", status, body)))
+    }
 }
 
 /// YouTube rejects titles over 100 characters or containing angle brackets.
