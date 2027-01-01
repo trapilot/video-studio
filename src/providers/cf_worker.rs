@@ -74,9 +74,6 @@ impl ProviderClient for CFWorkerClient {
 
     fn config(&self) -> ProviderConfig {
         ProviderConfig {
-            reset_daily: true,
-            reset_monthly: false,
-            reset_time: Some(60),
             daily_limit: Some(100000),
             retry_after: 5,
         }
@@ -114,7 +111,7 @@ impl CFWorkerClient {
                     account_id
                 );
 
-                let res = reqwest::Client::new()
+                let res = crate::helper::http_client()
                     .post(url)
                     .bearer_auth(&credential.api_key)
                     .json(&payload)
@@ -153,7 +150,7 @@ impl CFWorkerClient {
                     _ => Err(
                         ProviderError::ClientResponse {
                             client: "CFWorker".to_string(),
-                            error: "Invalid reponse type".to_string(),
+                            error: "Invalid response type".to_string(),
                         }
                     )
                 }

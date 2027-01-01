@@ -24,16 +24,16 @@ impl Uploader for YoutubeUploader {
         video_path: &str,
         title: &str,
         config: ChannelConfig,
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, UploadError> {
         println!("Uploading Youtube");
 
         let oauth_token = oauth::get_youtube_token(&db)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| UploadError::Rejected(e.to_string()))?;
 
         let access_token = oauth_token
             .access_token
-            .ok_or_else(|| "Missing youtube access token".to_string())?;
+            .ok_or_else(|| UploadError::Rejected("Missing youtube access token".to_string()))?;
 
         self.upload_internal(
             video_path,
@@ -52,7 +52,7 @@ impl YoutubeUploader {
         title: &str,
         config: &ChannelConfig,
         access_token: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, UploadError> {
         let metadata = match config {
             ChannelConfig::Youtube {
                 category_id,
@@ -72,14 +72,14 @@ impl YoutubeUploader {
                     "selfDeclaredMadeForKids": made_for_kids
                 }
             }),
-            _ => return Err("Youtube config incorrect".to_string()),
+            _ => return Err(UploadError::Rejected("Youtube config incorrect".to_string())),
         };
 
         let video_bytes = tokio::fs::read(video_path)
             .await
-            .map_err(|e| format!("read {}: {}", video_path, e))?;
+            .map_err(|e| UploadError::Rejected(format!("read {}: {}", video_path, e)))?;
         if video_bytes.is_empty() {
-            return Err(format!("{} is empty", video_path));
+            return Err(UploadError::Rejected(format!("{} is empty", video_path)));
         }
 
         let boundary = "foo_bar_baz";
@@ -103,24 +103,47 @@ impl YoutubeUploader {
 
         full_body.extend(format!("\r\n--{b}--\r\n", b = boundary).as_bytes());
 
-        let res = reqwest::Client::new()
+        let res = crate::helper::http_client()
             .post("https://www.googleapis.com/upload/youtube/v3/videos?uploadType=multipart&part=snippet,status")
+            .timeout(YOUTUBE_UPLOAD_TIMEOUT)
             .bearer_auth(access_token)
             .header("Content-Type", format!("multipart/related; boundary={}", boundary))
             .body(full_body)
             .send()
             .await
-            .map_err(|e| format!("YouTube upload failed: {}", e.without_url()))?;
+            .map_err(|e| {
+                let connect_failed = e.is_connect();
+                let message = format!("YouTube upload failed: {}", e.without_url());
+                // Not connected: nothing was sent. Anything else may have reached YouTube.
+                if connect_failed { UploadError::Rejected(message) } else { UploadError::Uncertain(message) }
+            })?;
 
-        let status = res.status();
-        let text = res.text().await.map_err(|e| e.to_string())?;
+        let status = res.status().as_u16();
+        // The video is stored once the status is 2xx; an unreadable body only loses the id.
+        let body = res.text().await.unwrap_or_default();
 
-        if status.is_success() {
-            println!("Youtube Upload OK!");
-            Ok(())
+        let id = read_upload_answer(status, &body)?;
+        if let Some(id) = &id {
+            println!("Youtube Upload OK! https://youtube.com/shorts/{}", id);
         } else {
-            Err(format!("upload failed: {status}, body: {text}"))
+            println!("Youtube Upload OK!");
         }
+        Ok(id)
+    }
+}
+
+/// Whole-request limit for the video upload (large body, slow links).
+const YOUTUBE_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
+
+/// Classify YouTube's answer to the upload request.
+fn read_upload_answer(status: u16, body: &str) -> Result<Option<String>, UploadError> {
+    if (200..300).contains(&status) {
+        let id = serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| v["id"].as_str().map(str::to_string));
+        Ok(id)
+    } else {
+        Err(UploadError::Rejected(format!("upload failed: {}, body: {}", status, body)))
     }
 }
 
@@ -138,6 +161,13 @@ fn youtube_title(title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn youtube_answer_is_classified() {
+        assert!(matches!(read_upload_answer(200, r#"{"id":"abc"}"#), Ok(Some(id)) if id == "abc"));
+        assert!(matches!(read_upload_answer(200, "x"), Ok(None)));
+        assert!(matches!(read_upload_answer(403, r#"{"error":"quota"}"#), Err(UploadError::Rejected(_))));
+    }
 
     #[test]
     fn youtube_title_is_sanitized() {

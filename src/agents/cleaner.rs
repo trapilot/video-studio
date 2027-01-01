@@ -38,14 +38,9 @@ impl Agent for CleanerAgent {
         }
 
         state.services.db
-            .complete_job(&job.id, "DONE".to_string())
+            .complete_production(job, "DONE".to_string())
             .await
-            .map_err(|e| AgentError::Handoff(e.to_string()))?;
-
-        state.services.db
-            .set_production_status(&job.production_id, ProductionStatus::Completed)
-            .await
-            .map_err(|e| AgentError::Handoff(e.to_string()))?;
+            .map_err(AgentError::Handoff)?;
 
         Ok(())
     }

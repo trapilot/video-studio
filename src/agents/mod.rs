@@ -1,3 +1,4 @@
+pub mod llm;
 pub mod producer;
 pub mod planner;
 pub mod writer;

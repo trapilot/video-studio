@@ -23,12 +23,18 @@ impl Uploader for TiktokUploader {
 
     async fn upload(
         &self,
-        db: &Arc<DbManager>,
+        _db: &Arc<DbManager>,
         video_path: &str,
         title: &str,
         config: ChannelConfig
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, UploadError> {
         println!("Uploading Tiktok");
+        self.upload_internal(video_path, title, config).await.map(|_| None).map_err(UploadError::Rejected)
+    }
+}
+
+impl TiktokUploader {
+    async fn upload_internal(&self, video_path: &str, title: &str, config: ChannelConfig) -> Result<(), String> {
 
         if self.access_token.trim().is_empty() {
             return Err("Missing TIKTOK_ACCESS_TOKEN".to_string());
@@ -67,7 +73,7 @@ impl Uploader for TiktokUploader {
             }
         };
 
-        let init_res = reqwest::Client::new()
+        let init_res = crate::helper::http_client()
             .post("https://open.tiktokapis.com/v2/post/publish/video/init/")
             .bearer_auth(&self.access_token)
             .header(reqwest::header::CONTENT_TYPE, "application/json; charset=UTF-8")
@@ -89,7 +95,7 @@ impl Uploader for TiktokUploader {
             .as_str()
             .ok_or_else(|| format!("TikTok init: missing upload_url: {}", init_json))?;
 
-        let put_res = reqwest::Client::new()
+        let put_res = crate::helper::http_client()
             .put(upload_url)
             .header(reqwest::header::CONTENT_TYPE, "video/mp4")
             .header(reqwest::header::CONTENT_LENGTH, size.to_string())
