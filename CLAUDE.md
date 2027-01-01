@@ -9,12 +9,13 @@ cargo build                  # compile
 cargo check                  # fast type-check (use after every edit)
 cargo clippy                 # lints
 cargo test                   # unit tests
-cargo test -- --ignored      # real FFmpeg render on generated assets (no API calls)
+cargo test renders -- --ignored   # real FFmpeg render on generated assets (no API calls)
+TEST_DATABASE_URL=postgres://... cargo test postgres -- --ignored   # database tests, needs a PostgreSQL server
 STUDIO_PROFILE=<id> cargo run   # scheduler + agents, runs forever
 ```
 
 - Do not `cargo run` without asking: it calls paid APIs, may open an OAuth browser flow on :8080 and uploads videos publicly to YouTube.
-- Requires `ffmpeg` and `ffprobe` on PATH and a `.env` copied from `.env.example`.
+- Requires `ffmpeg` and `ffprobe` on PATH, a PostgreSQL database (`createdb video_studio`) and a `.env` copied from `.env.example` with `DATABASE_URL` set.
 - Speech: local Piper in `tools/` (gitignored) if present, otherwise ElevenLabs (`ELEVEN_LABS_KEY_n`).
 - No minimum Rust version is pinned; use a recent stable toolchain.
 - Verify with `cargo check` and `cargo test`.
@@ -50,12 +51,12 @@ Agents never call HTTP APIs directly. They use `state.services.providers.acquire
 
 ## State and resume semantics
 
-- State is the `jobs` and `productions` tables in `data_history.db`. A job payload is the JSON of the previous agent's output; handoff is `db.handoff_job`.
+- State is the `jobs` and `productions` tables in the PostgreSQL database `DATABASE_URL`. Run one studio per database. A job payload is the JSON of the previous agent's output; handoff is `db.handoff_job`.
 - Failure: `AgentPool` calls `retry_job` (backoff via `jobs.run_after`, 60 s doubling to 1 h, `db::retry_delay_secs`) while `agent::should_retry` allows it (`max_retry` = 3 total attempts), then `fail_job` (job and production `failed`).
 - Startup: `recover_interrupted_jobs` requeues jobs left `processing`.
 - The Cleaner marks the production `completed`.
 - `APP_VERSION` (`src/db.rs`) filters which jobs are claimed and counted busy. Bump it after an incompatible payload change so old jobs are ignored.
-- The schema (`migrations/schema_01.sql`) is applied only when the DB file is created. The project is not deployed, so change the schema by editing `schema_01.sql` and deleting your local `data_history.db`.
+- The schema (`migrations/schema_01.sql`) is applied at every startup and must stay idempotent; it never alters an existing table. The project is not deployed, so change the schema by editing `schema_01.sql`, then dropping and recreating your local database.
 - New fields on payload structs should be `Option<T>` or `#[serde(default)]` so queued jobs still decode.
 - Assets are idempotent: Builder skips existing `shot_N/image.png` and `audio.wav`; Renderer skips existing `shot_N/video.mp4` and `final_video.mp4`. Delete them to force regeneration.
 - Output path: `./output/{YYYYMMDD}/{production_id}/` (`db.production_output_path`, dated by the production's creation, local time). The Cleaner deletes intermediates after publishing unless `cleanup.keep_intermediates`.

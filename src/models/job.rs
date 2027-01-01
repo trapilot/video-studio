@@ -47,7 +47,7 @@ pub struct Job {
     pub production_id: String,
     pub parent: agent::AgentType,
     pub agent: agent::AgentType,
-    pub version: String,
+    pub version: i32,
     pub status: JobStatus,
     pub payload: String,
     pub result: Option<String>,

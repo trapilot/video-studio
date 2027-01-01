@@ -32,7 +32,12 @@ pub struct Services {
 
 impl AppState {
     pub async fn build(profile: &'static entities::StudioProfile) -> Result<Self, Box<dyn std::error::Error>> {
-        let db = Arc::new(db::DbManager::new("data_history.db").await?);
+        // The URL holds the password: never print it.
+        let db_url = std::env::var("DATABASE_URL")
+            .ok()
+            .filter(|url| !url.trim().is_empty())
+            .ok_or("DATABASE_URL is not set (see .env.example)")?;
+        let db = Arc::new(db::DbManager::new(db_url.trim()).await?);
 
         let providers = Arc::new(provider::ProviderManager::new());
         providers.register_with_keys(

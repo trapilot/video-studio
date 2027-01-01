@@ -1,12 +1,14 @@
-use std::path::Path;
-use sqlx::sqlite::SqlitePoolOptions;
-use sqlx::SqlitePool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::PgPool;
 
 use crate::agent;
 use crate::models::*;
 
 
-pub const APP_VERSION: u8 = 1;
+pub const APP_VERSION: i32 = 1;
+
+/// Advisory lock key that serializes schema creation.
+const SCHEMA_LOCK_ID: i64 = 0x5644_5354_5544_494F;
 
 /// Delay before retry number `retry_count + 1`: 60 s doubling, capped at 1 h.
 pub fn retry_delay_secs(retry_count: i64) -> i64 {
@@ -15,27 +17,31 @@ pub fn retry_delay_secs(retry_count: i64) -> i64 {
 
 #[derive(Clone)]
 pub struct DbManager {
-    pub pool: SqlitePool,
+    pub pool: PgPool,
 }
 impl DbManager {
     pub async fn new(db_url: &str) -> Result<Self, sqlx::Error> {
-        let initialized = Path::new(db_url).exists();
-        if !initialized {
-            std::fs::File::create(db_url).ok();
-        }
+        Self::with_options(db_url.parse::<PgConnectOptions>()?).await
+    }
 
-        let pool = SqlitePoolOptions::new()
+    /// Connect and apply the schema. Its statements are idempotent.
+    async fn with_options(options: PgConnectOptions) -> Result<Self, sqlx::Error> {
+        let pool = PgPoolOptions::new()
             .max_connections(10)
-            .connect(&format!("sqlite:{}?mode=rwc", db_url))
+            .connect_with(options)
             .await?;
 
-        if !initialized {
-            sqlx::query(include_str!("../migrations/schema_01.sql"))
-                .execute(&pool)
-                .await?;
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        }
-
+        // Concurrent `CREATE ... IF NOT EXISTS` can fail, so take a lock that
+        // is held until the transaction ends.
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(SCHEMA_LOCK_ID)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::raw_sql(include_str!("../migrations/schema_01.sql"))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
 
         // let now_date = chrono::Utc::now().date_naive();
         // let schema01_date = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
@@ -60,7 +66,7 @@ impl DbManager {
                 expires_at,
                 updated_at
             FROM oauth_tokens
-            WHERE provider = ?
+            WHERE provider = $1
             "#
         )
         .bind(provider)
@@ -86,7 +92,7 @@ impl DbManager {
                 expires_at,
                 updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
             ON CONFLICT(provider)
             DO UPDATE SET
                 client_id = excluded.client_id,
@@ -137,7 +143,7 @@ impl DbManager {
                 created_at,
                 updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             "#
         )
         .bind(uuid::Uuid::new_v4().to_string())
@@ -160,14 +166,15 @@ impl DbManager {
         let job = sqlx::query_as::<_, Job>(
             r#"
             UPDATE jobs
-            SET status = ?, locked_at = ?
+            SET status = $1, locked_at = $2
             WHERE id = (
                 SELECT id
                 FROM jobs
-                WHERE version = ? AND status = ? AND locked_at IS NULL
-                  AND (run_after IS NULL OR run_after <= ?)
+                WHERE version = $3 AND status = $4 AND locked_at IS NULL
+                  AND (run_after IS NULL OR run_after <= $5)
                 ORDER BY created_at
                 LIMIT 1
+                FOR UPDATE SKIP LOCKED
             )
             RETURNING *
             "#
@@ -196,8 +203,8 @@ impl DbManager {
         sqlx::query(
             r#"
             UPDATE jobs
-            SET status = ?, result = ?, updated_at = ?
-            WHERE id = ?
+            SET status = $1, result = $2, updated_at = $3
+            WHERE id = $4
             "#,
         )
         .bind(JobStatus::Completed.to_string())
@@ -223,9 +230,9 @@ impl DbManager {
         sqlx::query(
             r#"
             UPDATE jobs
-            SET status = ?, result = ?, updated_at = ?, locked_at = NULL,
-                retry_count = retry_count + 1, run_after = ?
-            WHERE id = ?
+            SET status = $1, result = $2, updated_at = $3, locked_at = NULL,
+                retry_count = retry_count + 1, run_after = $4
+            WHERE id = $5
             "#,
         )
         .bind(JobStatus::Pending.to_string())
@@ -248,8 +255,8 @@ impl DbManager {
         sqlx::query(
             r#"
             UPDATE jobs
-            SET status = ?, result = ?, updated_at = ?, locked_at = NULL
-            WHERE id = ?
+            SET status = $1, result = $2, updated_at = $3, locked_at = NULL
+            WHERE id = $4
             "#,
         )
         .bind(JobStatus::Failed.to_string())
@@ -267,7 +274,7 @@ impl DbManager {
         production_id: &str,
         status: ProductionStatus,
     ) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE productions SET status = ?, updated_at = ? WHERE id = ?")
+        sqlx::query("UPDATE productions SET status = $1, updated_at = $2 WHERE id = $3")
             .bind(status.to_string())
             .bind(chrono::Utc::now().timestamp())
             .bind(production_id)
@@ -279,7 +286,7 @@ impl DbManager {
     /// Unlock a claimed job that couldn't be started (agent pool full), without
     /// touching its retry count.
     pub async fn release_job(&self, job_id: &str) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE jobs SET status = ?, locked_at = NULL WHERE id = ?")
+        sqlx::query("UPDATE jobs SET status = $1, locked_at = NULL WHERE id = $2")
             .bind(JobStatus::Pending.to_string())
             .bind(job_id)
             .execute(&self.pool)
@@ -291,7 +298,7 @@ impl DbManager {
     /// interrupted by a crash or restart. Requeue it; otherwise it stays locked
     /// forever and (for the Planner) blocks every new production.
     pub async fn recover_interrupted_jobs(&self) -> Result<u64, sqlx::Error> {
-        let result = sqlx::query("UPDATE jobs SET status = ?, locked_at = NULL WHERE status = ?")
+        let result = sqlx::query("UPDATE jobs SET status = $1, locked_at = NULL WHERE status = $2")
             .bind(JobStatus::Pending.to_string())
             .bind(JobStatus::Processing.to_string())
             .execute(&self.pool)
@@ -303,8 +310,8 @@ impl DbManager {
         let result = sqlx::query(
             r#"
             UPDATE jobs
-            SET status = ?, retry_count = 0, locked_at = NULL
-            WHERE id = ?
+            SET status = $1, retry_count = 0, locked_at = NULL
+            WHERE id = $2
             "#
         )
         .bind(JobStatus::Pending.to_string())
@@ -361,7 +368,7 @@ impl DbManager {
                 created_at,
                 updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             "#,
         )
         .bind(&production_id)
@@ -384,7 +391,7 @@ impl DbManager {
             r#"
             SELECT COUNT(*)
             FROM productions
-            WHERE created_at >= ?
+            WHERE created_at >= $1
             "#
         )
         .bind(start)
@@ -402,8 +409,8 @@ impl DbManager {
         let production = sqlx::query_as::<_, Production>(
             r#"
             UPDATE productions
-            SET topic = ?, updated_at = ?
-            WHERE id = ?
+            SET topic = $1, updated_at = $2
+            WHERE id = $3
             RETURNING *
             "#,
         )
@@ -423,15 +430,15 @@ impl DbManager {
             r#"
             SELECT topic
             FROM productions
-            WHERE profile = ? AND created_at >= ? AND status != ? AND topic IS NOT NULL
+            WHERE profile = $1 AND created_at >= $2 AND status != $3 AND topic IS NOT NULL
             ORDER BY created_at DESC
-            LIMIT ?
+            LIMIT $4
             "#
         )
         .bind(profile)
         .bind(since)
         .bind(ProductionStatus::Failed.to_string())
-        .bind(limit)
+        .bind(i64::from(limit))
         .fetch_all(&self.pool)
         .await?;
 
@@ -440,7 +447,7 @@ impl DbManager {
     
     /// Profile id a production was created with.
     pub async fn get_production_profile(&self, production_id: &str) -> Result<Option<String>, sqlx::Error> {
-        sqlx::query_scalar::<_, String>("SELECT profile FROM productions WHERE id = ?")
+        sqlx::query_scalar::<_, String>("SELECT profile FROM productions WHERE id = $1")
             .bind(production_id)
             .fetch_optional(&self.pool)
             .await
@@ -450,13 +457,13 @@ impl DbManager {
         &self,
         agent: agent::AgentType,
     ) -> Result<bool, sqlx::Error> {
-        let exists: i64 = sqlx::query_scalar(
+        let exists: bool = sqlx::query_scalar(
             r#"
             SELECT EXISTS(
                 SELECT 1
                 FROM jobs
-                WHERE version = ? AND agent = ?
-                AND status IN (?, ?)
+                WHERE version = $1 AND agent = $2
+                AND status IN ($3, $4)
             )
             "#,
         )
@@ -467,7 +474,7 @@ impl DbManager {
         .fetch_one(&self.pool)
         .await?;
 
-        Ok(exists > 0)
+        Ok(exists)
     }
 
     /// Local midnight today. "Per day" limits use the machine's local day,
@@ -492,7 +499,7 @@ impl DbManager {
     /// Output folder of a production, dated by the production's creation (local date),
     /// so every agent and retry of that production uses the same folder.
     pub async fn production_output_path(&self, production_id: &str) -> Result<String, sqlx::Error> {
-        let created: i64 = sqlx::query_scalar("SELECT created_at FROM productions WHERE id = ?")
+        let created: i64 = sqlx::query_scalar("SELECT created_at FROM productions WHERE id = $1")
             .bind(production_id)
             .fetch_one(&self.pool)
             .await?;
@@ -500,19 +507,59 @@ impl DbManager {
     }
 }
 
+/// PostgreSQL databases for tests, each in its own schema of `TEST_DATABASE_URL`.
+#[cfg(test)]
+pub mod test_support {
+    use sqlx::postgres::PgConnectOptions;
+    use sqlx::{AssertSqlSafe, Connection, PgConnection};
+
+    use super::DbManager;
+
+    pub struct TestDb {
+        pub db: DbManager,
+        /// Connect options with `search_path` set to the test schema.
+        pub options: PgConnectOptions,
+        server: PgConnectOptions,
+        schema: String,
+    }
+
+    impl TestDb {
+        pub async fn new() -> Self {
+            let url = std::env::var("TEST_DATABASE_URL")
+                .expect("set TEST_DATABASE_URL to run the PostgreSQL tests");
+            let server: PgConnectOptions = url.parse().expect("invalid TEST_DATABASE_URL");
+            let schema = format!("video_studio_test_{}", uuid::Uuid::new_v4().simple());
+
+            run(&server, format!("CREATE SCHEMA {}", schema)).await;
+            let options = server.clone().options([("search_path", schema.as_str())]);
+            let db = DbManager::with_options(options.clone()).await.unwrap();
+
+            Self { db, options, server, schema }
+        }
+
+        pub async fn drop_schema(self) {
+            self.db.pool.close().await;
+            run(&self.server, format!("DROP SCHEMA {} CASCADE", self.schema)).await;
+        }
+    }
+
+    async fn run(server: &PgConnectOptions, sql: String) {
+        let mut conn = PgConnection::connect_with(server).await.unwrap();
+        sqlx::raw_sql(AssertSqlSafe(sql)).execute(&mut conn).await.unwrap();
+        conn.close().await.unwrap();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    async fn temp_db() -> (DbManager, std::path::PathBuf) {
-        let path = std::env::temp_dir().join(format!("video_studio_test_{}.db", uuid::Uuid::new_v4()));
-        let db = DbManager::new(path.to_str().unwrap()).await.unwrap();
-        (db, path)
-    }
+    use super::test_support::TestDb;
 
     #[tokio::test]
-    async fn queue_topics_backoff_and_recovery() {
-        let (db, path) = temp_db().await;
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_queue_topics_backoff_and_recovery() {
+        let test = TestDb::new().await;
+        let db = &test.db;
 
         // Topic history is per profile and skips failed productions.
         let kids = db.create_production("kids_edu", "t".into()).await.unwrap();
@@ -533,7 +580,7 @@ mod tests {
         assert!(db.claim_job().await.unwrap().is_none(), "retry must wait for its backoff");
 
         // A job left in `processing` by a crash is requeued at startup.
-        sqlx::query("UPDATE jobs SET run_after = NULL WHERE id = ?").bind(&job.id).execute(&db.pool).await.unwrap();
+        sqlx::query("UPDATE jobs SET run_after = NULL WHERE id = $1").bind(&job.id).execute(&db.pool).await.unwrap();
         let job = db.claim_job().await.unwrap().expect("claimable after backoff");
         assert_eq!(job.retry_count, 1);
         assert_eq!(db.recover_interrupted_jobs().await.unwrap(), 1);
@@ -544,12 +591,70 @@ mod tests {
         let job = db.claim_job().await.unwrap().unwrap();
         assert_eq!(job.retry_count, 1);
         db.fail_job(&job, "gave up".into()).await.unwrap();
-        let status: String = sqlx::query_scalar("SELECT status FROM productions WHERE id = ?")
+        let status: String = sqlx::query_scalar("SELECT status FROM productions WHERE id = $1")
             .bind(&kids).fetch_one(&db.pool).await.unwrap();
         assert_eq!(status, "failed");
 
-        db.pool.close().await;
-        let _ = std::fs::remove_file(&path);
+        test.drop_schema().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_concurrent_claims_are_distinct() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+
+        let production = db.create_production("kids_edu", "t".into()).await.unwrap();
+        for _ in 0..20 {
+            db.create_job(production.clone(), agent::AgentType::Producer, agent::AgentType::Planner, "{}".into()).await.unwrap();
+        }
+
+        // A claim may find every remaining row locked and return nothing, so retry in rounds.
+        let mut claimed = Vec::new();
+        for _ in 0..20 {
+            let results = futures::future::join_all((0..30).map(|_| db.claim_job())).await;
+            claimed.extend(results.into_iter().filter_map(|job| job.unwrap()).map(|job| job.id));
+            if claimed.len() >= 20 {
+                break;
+            }
+        }
+
+        assert_eq!(claimed.len(), 20);
+        let distinct: std::collections::HashSet<_> = claimed.iter().collect();
+        assert_eq!(distinct.len(), 20);
+
+        test.drop_schema().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_schema_applies_twice() {
+        let test = TestDb::new().await;
+        let production = test.db.create_production("kids_edu", "t".into()).await.unwrap();
+
+        let again = DbManager::with_options(test.options.clone()).await.unwrap();
+        assert_eq!(again.get_production_profile(&production).await.unwrap().as_deref(), Some("kids_edu"));
+
+        again.pool.close().await;
+        test.drop_schema().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_agent_is_busy_until_job_completes() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+        assert!(!db.agent_is_busy(agent::AgentType::Planner).await.unwrap());
+
+        let production = db.create_production("kids_edu", "t".into()).await.unwrap();
+        db.create_job(production, agent::AgentType::Producer, agent::AgentType::Planner, "{}".into()).await.unwrap();
+        assert!(db.agent_is_busy(agent::AgentType::Planner).await.unwrap());
+
+        let job = db.claim_job().await.unwrap().expect("job claimable");
+        db.complete_job(&job.id, "done".into()).await.unwrap();
+        assert!(!db.agent_is_busy(agent::AgentType::Planner).await.unwrap());
+
+        test.drop_schema().await;
     }
 
     #[test]

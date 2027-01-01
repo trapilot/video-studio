@@ -2,7 +2,7 @@
 
 Video Studio is an autonomous studio that produces short vertical videos of any kind you define and publishes them to YouTube Shorts. Kids stories, explainers and product promos all run through the same pipeline. Only the **studio profile** changes.
 
-It runs as a job queue. A **production** is one video from topic to upload, made of a chain of jobs. A scheduler creates a production, and a chain of agents (Planner, Writer, Builder, Renderer, Publisher, Cleaner) each pick up one job, do one piece of work and hand the result to the next agent. Everything is stored in SQLite, so a crash or an API failure resumes where it stopped.
+It runs as a job queue. A **production** is one video from topic to upload, made of a chain of jobs. A scheduler creates a production, and a chain of agents (Planner, Writer, Builder, Renderer, Publisher, Cleaner) each pick up one job, do one piece of work and hand the result to the next agent. Everything is stored in PostgreSQL, so a crash or an API failure resumes where it stopped.
 
 > **Warning.** Running the studio calls paid or quota-limited APIs (Gemini, Cloudflare Workers AI) and **uploads videos publicly** to YouTube. Read [Quick start](#quick-start) before the first run.
 
@@ -17,7 +17,7 @@ It runs as a job queue. A **production** is one video from topic to upload, made
  scheduler task ─────────┼─► productions + first job  ──┐                   │
  (every 30 s, up to      │                            ▼                   │
   productions_per_day)      │              ┌──────────────────────┐          │
-                         │              │  jobs table (SQLite) │◄───┐     │
+                         │              │ jobs table (Postgres)│◄───┐     │
                          │              └──────────┬───────────┘    │     │
                          │       dispatch loop:    │ claim_job()    │     │
                          │                         ▼                │     │
@@ -169,6 +169,7 @@ Run it with `STUDIO_PROFILE=product_promo cargo run`.
 
 - **Rust**, a recent stable toolchain (edition 2021; no minimum version is pinned in `Cargo.toml`).
 - **FFmpeg and ffprobe** on `PATH`.
+- **PostgreSQL** (tested with 16), a running server and an empty database: `createdb video_studio`.
 - **Speech engine**, one of:
   - **Piper** (optional, free, local). Install it in `tools/`; if it is present the Builder uses it. Otherwise set `ELEVEN_LABS_KEY_1` and the Builder falls back to ElevenLabs.
   - **ElevenLabs** (paid/quota-limited): set `ELEVEN_LABS_KEY_1` (and more keys if you have them).
@@ -181,7 +182,8 @@ Run it with `STUDIO_PROFILE=product_promo cargo run`.
 ### Run
 
 ```bash
-cp .env.example .env     # then fill in the keys, see Configuration
+createdb video_studio    # once; the studio creates the tables itself
+cp .env.example .env     # then set DATABASE_URL and the keys, see Configuration
 cargo check
 cargo test
 cargo run                # or: STUDIO_PROFILE=explainer cargo run
@@ -199,6 +201,7 @@ On the first run, if no YouTube token is stored in the database, the studio star
 
 | Variable | Used by | Meaning |
 |---|---|---|
+| `DATABASE_URL` | `main.rs` | Required. PostgreSQL connection URL, `postgres://user:password@localhost:5432/video_studio`. Percent-encode special characters in the password. Add `?sslmode=require` for a remote server: the database holds OAuth tokens. |
 | `STUDIO_PROFILE` | `main.rs`, `entities::active_profile` | Profile id for new productions. Default `kids_edu`. |
 | `STUDIO_DATA_DIR` | `entities::character::init` | Folder that holds `characters/<profile_id>/*.toml`. Default `./data`. |
 | `GEMINI_FALLBACK_MODEL` | Gemini provider | Optional. Model tried when the main model answers "high demand" / 503 UNAVAILABLE. |
@@ -229,7 +232,7 @@ On the first run, if no YouTube token is stored in the database, the studio star
 | Where | Value |
 |---|---|
 | `db.rs` `APP_VERSION` | `1`. Only jobs with this version are claimed. |
-| `db.rs` `DbManager::new` | database file `data_history.db`, created next to where you run the binary |
+| `db.rs` `DbManager::with_options` | up to 10 pooled database connections |
 | Job `max_retry` | 3 (schema default) |
 | `Transition::DURATION` | 2.0 s cross-fade, shortened to half of the shorter clip |
 
@@ -335,7 +338,9 @@ output/
 
 ### The database
 
-`data_history.db` (SQLite, gitignored). The schema is in `migrations/schema_01.sql` and is applied **only when the database file is created**. The project is not deployed yet, so to change the schema, edit `schema_01.sql` and delete your local `data_history.db`.
+PostgreSQL, given by `DATABASE_URL`. Create the database once with `createdb video_studio`. The schema is in `migrations/schema_01.sql` and is applied **at every startup**. It only creates what is missing and never alters an existing table. The project is not deployed yet, so to change the schema, edit `schema_01.sql`, then drop and recreate your local database (`dropdb video_studio`, `createdb video_studio`). This also deletes the stored YouTube login.
+
+Run **one studio per database**: at startup it requeues every `processing` job, so a second instance would run the first one's jobs again and could upload a video twice.
 
 ---
 
@@ -344,11 +349,12 @@ output/
 ```bash
 cargo check                # fast type-check, use after every edit
 cargo clippy               # lints
-cargo test                 # unit tests (profiles, characters, storyboard, planner, renderer ASS, db queue, helpers, YouTube title)
-cargo test -- --ignored    # real FFmpeg render on generated assets, no API calls
+cargo test                 # unit tests (profiles, characters, storyboard, planner, renderer ASS, helpers, YouTube title)
+cargo test renders -- --ignored    # real FFmpeg render on generated assets, no API calls
+TEST_DATABASE_URL=postgres://user:password@localhost:5432/video_studio_test cargo test postgres -- --ignored    # database tests
 ```
 
-Tests need `ffmpeg` and `ffprobe` on `PATH` only for the ignored render test. No test calls a paid API or uploads.
+Tests need `ffmpeg` and `ffprobe` on `PATH` only for the ignored render test. The database tests need a PostgreSQL server in `TEST_DATABASE_URL` (never `DATABASE_URL`) and a role that may create schemas: each test works in its own schema and drops it at the end. A plain `cargo test` reports them as ignored. No test calls a paid API or uploads.
 
 Do not use `cargo run` to test: it spends credits and uploads publicly.
 

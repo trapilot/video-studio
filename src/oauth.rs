@@ -6,11 +6,6 @@ use crate::db::DbManager;
 use crate::models::*;
 
 
-#[derive(Debug)]
-struct DbError(String);
-
-impl warp::reject::Reject for DbError {}
-
 /// True once YouTube authorization has completed (a refresh token is stored).
 /// A `youtube` row alone is not enough: it is saved before the user authorizes,
 /// so an interrupted first run must start the OAuth flow again.
@@ -87,17 +82,40 @@ async fn handle_callback(
     params: HashMap<String, String>,
     db: Arc<DbManager>,
 ) -> Result<impl warp::Reply, warp::Rejection> {
-    if let Some(code) = params.get("code") {
-        let mut auth_token = get_youtube_token(&db)
-            .await
-            .map_err(|e| warp::reject::custom(DbError(e.to_string())))?;
+    let Some(code) = params.get("code") else {
+        eprintln!("🔴 YouTube: authorization was not granted");
+        return Ok("Authorization was not granted. Restart the studio to try again.");
+    };
 
-        auth_token.auth_code = Some(code.clone()); // Override auth code
+    let result = match pending_login(&db, code).await {
+        Ok(token) => exchange_youtube_auth_code(&db, token).await,
+        Err(e) => Err(e),
+    };
 
-        let _ = exchange_youtube_auth_code(&db, auth_token).await;
+    match result {
+        Ok(_) => {
+            println!("🔑 YouTube: authorized");
+            Ok("Authorization successful. You can close this tab.")
+        }
+        Err(e) => {
+            eprintln!("🔴 YouTube: {}", e);
+            Ok("Authorization failed. See the studio log, then restart the studio to try again.")
+        }
     }
+}
 
-    Ok("Authorization successful. You can close this tab.")
+/// The row saved when the login started, with the code Google sent back.
+/// Reads the row directly: `get_youtube_token` rejects it because it has no
+/// refresh token yet.
+async fn pending_login(db: &Arc<DbManager>, code: &str) -> Result<OAuthToken, String> {
+    let mut token = db
+        .get_oauth_token("youtube")
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("Youtube token not found")?;
+
+    token.auth_code = Some(code.to_string());
+    Ok(token)
 }
 
 async fn init_youtube_oauth(
@@ -355,11 +373,13 @@ pub async fn refresh_youtube_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::test_support::TestDb;
 
     #[tokio::test]
-    async fn half_finished_login_is_not_authorized() {
-        let path = std::env::temp_dir().join(format!("video_studio_oauth_{}.db", uuid::Uuid::new_v4()));
-        let db = Arc::new(DbManager::new(path.to_str().unwrap()).await.unwrap());
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_half_finished_login_is_not_authorized() {
+        let test = TestDb::new().await;
+        let db = Arc::new(test.db.clone());
         let token = |refresh: Option<&str>| OAuthToken {
             provider: "youtube".into(),
             client_id: "id".into(),
@@ -378,6 +398,11 @@ mod tests {
         assert!(!has_auth_token(&db).await, "row without refresh token");
         assert!(get_youtube_token(&db).await.unwrap_err().contains("not authorized"));
 
+        // The browser callback can still load that row to exchange the code.
+        let pending = pending_login(&db, "code").await.unwrap();
+        assert_eq!(pending.auth_code.as_deref(), Some("code"));
+        assert_eq!(pending.client_id, "id");
+
         db.save_oauth_token(&token(Some("refresh"))).await.unwrap();
         assert!(has_auth_token(&db).await);
 
@@ -386,7 +411,6 @@ mod tests {
         assert!(!seed_from_env(&db).await.unwrap());
         std::env::remove_var("YOUTUBE_REFRESH_TOKEN");
 
-        db.pool.close().await;
-        let _ = std::fs::remove_file(&path);
+        test.drop_schema().await;
     }
 }

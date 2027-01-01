@@ -94,9 +94,15 @@ impl Studio {
 
     async fn dispatch(&self) {
         loop {
-            let Ok(Some(job)) = self.state.services.db.claim_job().await else {
-                tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
-                continue;
+            let job = match self.state.services.db.claim_job().await {
+                Ok(Some(job)) => job,
+                result => {
+                    if let Err(e) = result {
+                        println!("🔴 Claim job ERR: {}", e);
+                    }
+                    tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+                    continue;
+                }
             };
 
             let Some(entry) = self.registry.get(&job.agent) else {
@@ -128,9 +134,10 @@ impl Studio {
                     .await
                     .unwrap_or(true);
                 
+                // On a DB error assume the daily limit is reached.
                 let today_count = db.count_productions_today()
                     .await
-                    .unwrap_or(0);
+                    .unwrap_or(i64::MAX);
 
                 if !planner_busy && today_count < productions_per_day {
                     match db.create_production(state.profile.id, format!("Create {}", state.profile.format)).await {
