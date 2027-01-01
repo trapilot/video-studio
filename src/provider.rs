@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 use thiserror::Error;
 use serde::{Deserialize, Serialize};
 use strum_macros::{Display, EnumString};
@@ -20,15 +20,6 @@ pub enum Provider {
 pub struct ProviderConfig {
     pub daily_limit: Option<u32>,
     pub retry_after: u64,
-    
-    // requests_per_minute: u64,
-    // tokens_per_minute: u64,
-    // requests_per_day: u64,
-
-    pub reset_daily: bool,
-    pub reset_monthly: bool,
-
-    pub reset_time: Option<u32>, // hour * 3600 + minutes * 60 + seconds,
 }
 
 pub struct ScriptRequest {
@@ -70,8 +61,6 @@ pub enum ProviderRequest {
     Script(ScriptRequest),
     Image(ImageRequest),
     Audio(AudioRequest),
-    // Video(VideoRequest),
-    // Embedding(EmbeddingRequest),
 }
 
 pub enum ProviderResponse {
@@ -106,7 +95,7 @@ pub enum ProviderError {
     #[error("[{provider}] Provider response error {error}")]
     InvalidResponse { provider: String, error: String },
 
-    #[error("Provider reponse not match")]
+    #[error("Provider response not match")]
     UnexpectedResponse,
 
     #[error("[{0}] Provider does not support")]
@@ -217,35 +206,81 @@ pub struct CircuitBreaker {
     pub is_open: bool,
 }
 
+/// Keys of one provider plus the circuit breaker, guarded by one mutex.
 #[derive(Debug)]
-pub struct ProviderState {
-    pub running: u32,
-    pub maximum: u32,
-
-    pub next_index: usize,
-    pub keys: Vec<ApiKeyState>,
-
-    pub circuit: CircuitBreaker,
+struct KeyRing {
+    next_index: usize,
+    keys: Vec<ApiKeyState>,
+    circuit: CircuitBreaker,
 }
 
-pub struct ProviderRuntime {
-    pub state: ProviderState,
-    pub config: ProviderConfig,
-    pub client: Arc<dyn ProviderClient>,
+impl KeyRing {
+    /// The one key-selection loop: round-robin from `next_index`, daily reset,
+    /// `blocked_until`, `daily_limit`. Indices in `skip` were already tried.
+    /// Counts the use of the chosen key.
+    fn pick(&mut self, now: u64, skip: &[usize]) -> Option<usize> {
+        let total = self.keys.len();
+        if total == 0 {
+            return None;
+        }
+        let today = now / 86400;
+        let start = self.next_index % total;
+
+        for step in 0..total {
+            let idx = (start + step) % total;
+            if skip.contains(&idx) {
+                continue;
+            }
+
+            let key = &mut self.keys[idx];
+            if key.last_reset_day != today {
+                key.daily_used = 0;
+                key.last_reset_day = today;
+                key.blocked_until = 0;
+            }
+            if key.blocked_until > now {
+                continue;
+            }
+            if key.daily_limit.is_some_and(|limit| key.daily_used >= limit) {
+                continue;
+            }
+
+            key.daily_used += 1;
+            self.next_index = (idx + 1) % total;
+            return Some(idx);
+        }
+        None
+    }
+
+    fn block(&mut self, index: usize, until: u64) {
+        if let Some(key) = self.keys.get_mut(index) {
+            key.blocked_until = until;
+        }
+    }
+}
+
+struct ProviderRuntime {
+    client: Arc<dyn ProviderClient>,
+    /// The `concurrency` given to `register_with_keys`.
+    concurrency: u32,
+    /// One permit per concurrent call.
+    slots: Arc<Semaphore>,
+    keys: Mutex<KeyRing>,
 }
 
 #[derive(Clone)]
 pub struct ProviderManager {
-    inner: Arc<RwLock<HashMap<Provider, Arc<Mutex<ProviderRuntime>>>>>,
+    inner: Arc<RwLock<HashMap<Provider, Arc<ProviderRuntime>>>>,
 }
 
-#[derive(Clone)]
+/// One call slot plus the key chosen for it. The slot is free again when the
+/// guard is dropped.
 pub struct ProviderGuard {
     provider: Provider,
     key_index: usize,
     credential: ApiCredential,
-    client: Arc<dyn ProviderClient>,
-    manager: ProviderManager,
+    runtime: Arc<ProviderRuntime>,
+    _slot: OwnedSemaphorePermit,
 }
 
 #[async_trait::async_trait]
@@ -389,12 +424,11 @@ impl ProviderManager {
         let config = client.config();
         let requires_account = client.requires_account();
 
-        let runtime = Arc::new(Mutex::new(ProviderRuntime {
-            config,
+        let runtime = Arc::new(ProviderRuntime {
             client,
-            state: ProviderState {
-                running: 0,
-                maximum: concurrency,
+            concurrency,
+            slots: Arc::new(Semaphore::new(concurrency as usize)),
+            keys: Mutex::new(KeyRing {
                 next_index: 0,
                 keys: vec![],
                 circuit: CircuitBreaker {
@@ -402,8 +436,8 @@ impl ProviderManager {
                     last_failure_time: 0,
                     is_open: false,
                 },
-            },
-        }));
+            }),
+        });
 
         {
             // Only lock write operations when hardcoded at app startup.
@@ -414,91 +448,43 @@ impl ProviderManager {
         self.load_keys_from_env(&provider, &config, env_prefix, requires_account).await;
     }
 
+    async fn runtime(&self, provider: &Provider) -> Option<Arc<ProviderRuntime>> {
+        self.inner.read().await.get(provider).cloned()
+    }
+
     pub async fn acquire(&self, provider: &Provider) -> Option<ProviderGuard> {
+        let runtime = self.runtime(provider).await?;
+
         loop {
-            // Get the mutex specific to that provider using Read lock (without blocking others)
-            let runtime_mutex = {
-                let map = self.inner.read().await;
-                map.get(provider).cloned()?
-            };
-            
-            // Lock only the current provider's runtime
-            let mut runtime: tokio::sync::MutexGuard<'_, ProviderRuntime> = runtime_mutex.lock().await;
+            let slot = runtime.slots.clone().acquire_owned().await.ok()?;
+            let mut ring = runtime.keys.lock().await;
+            let now = Self::now_secs();
 
-            let client = runtime.client.clone();
-            let state = &mut runtime.state;
-            
-            // #[cfg(debug_assertions)]
-            // println!("{:#?}", state);
-
-            if state.circuit.is_open {
-                let elapsed = Self::now_day() - state.circuit.last_failure_time;
-
-                if elapsed < 60 {
+            if ring.circuit.is_open {
+                if now.saturating_sub(ring.circuit.last_failure_time) < 60 {
                     return None;
                 }
-
-                state.circuit.is_open = false;
-                state.circuit.failure_count = 0;
+                ring.circuit.is_open = false;
+                ring.circuit.failure_count = 0;
             }
 
-            if state.running >= state.maximum {
-                drop(runtime);
-
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                continue;
-            }
-
-            let now = Self::now_day();
-            let today = Self::current_day();
-
-            let max_attempts = state.keys.len();
-            if max_attempts == 0 {
+            if ring.keys.is_empty() {
                 return None;
             }
 
-            for _ in 0..max_attempts {
-                let idx = state.next_index % max_attempts;
-                
-                state.next_index += 1;
-                if state.next_index >= max_attempts {
-                    state.next_index = 0;
-                }
-
-                let key = &mut state.keys[idx];
-
-                if key.last_reset_day != today {
-                    key.daily_used = 0;
-                    key.last_reset_day = today;
-                    key.blocked_until = 0;
-                }
-
-                if key.blocked_until > now {
-                    continue;
-                }
-
-                if let Some(daily_limit) = key.daily_limit {
-                    if key.daily_used >= daily_limit {
-                        continue;
-                    }
-                }
-                
-                let credential = key.credential.clone();
-
-                key.daily_used += 1;
-                state.running += 1;
-
+            if let Some(idx) = ring.pick(now, &[]) {
+                let running = (runtime.concurrency as usize).saturating_sub(runtime.slots.available_permits());
                 // Never log the key itself.
                 println!(
                     "[{}] acquired key #{} | used today: {} | running: {}/{}",
-                    provider, idx + 1, key.daily_used, state.running, state.maximum,
+                    provider, idx + 1, ring.keys[idx].daily_used, running, runtime.concurrency,
                 );
                 return Some(ProviderGuard {
-                    key_index: idx,
-                    credential,
                     provider: provider.clone(),
-                    client: client.clone(),
-                    manager: self.clone(),
+                    key_index: idx,
+                    credential: ring.keys[idx].credential.clone(),
+                    runtime: runtime.clone(),
+                    _slot: slot,
                 });
             }
 
@@ -506,7 +492,7 @@ impl ProviderManager {
             // MAX_ACQUIRE_WAIT_SECS (disabled until tomorrow, daily limit), return
             // None so the job fails and the queue retries it with its backoff,
             // instead of blocking this agent for hours.
-            let soonest = state.keys
+            let soonest = ring.keys
                 .iter()
                 .map(|k| {
                     let over_limit = k.daily_limit.is_some_and(|l| k.daily_used >= l);
@@ -519,95 +505,11 @@ impl ProviderManager {
                 return None;
             }
 
-            // Release the lock before repeating/waiting
-            drop(runtime);
+            // Free the lock and the slot while waiting.
+            drop(ring);
+            drop(slot);
 
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        };
-    }
-
-    async fn release(&self, provider: &Provider) {
-        let runtime_mutex = {
-            let map = self.inner.read().await;
-            map.get(provider).cloned()
-        };
-
-        if let Some(mutex) = runtime_mutex {
-            let mut runtime = mutex.lock().await;
-
-            // Only free the slot. The circuit is reset by `record_success`, so
-            // failures accumulate across calls and can actually open it.
-            runtime.state.running = runtime.state.running.saturating_sub(1);
-        }
-    }
-
-    async fn record_success(&self, provider: &Provider) {
-        let runtime_mutex = {
-            let map = self.inner.read().await;
-            map.get(provider).cloned()
-        };
-
-        if let Some(mutex) = runtime_mutex {
-            let mut runtime = mutex.lock().await;
-            runtime.state.circuit.failure_count = 0;
-            runtime.state.circuit.is_open = false;
-        }
-    }
-    
-    async fn block_key(
-        &self,
-        provider: &Provider,
-        api_key: &str,
-        seconds: u64
-    ) {
-        let runtime_mutex = {
-            let map = self.inner.read().await;
-            map.get(provider).cloned()
-        };
-
-        if let Some(mutex) = runtime_mutex {
-            let mut runtime = mutex.lock().await;
-
-            let now = Self::now_day();
-            
-            if let Some(key) = runtime.state.keys.iter_mut().find(|k| k.credential.api_key == api_key) {
-                key.blocked_until = now + seconds;
-            }
-        }
-    }
-
-    /// Block the key at `index` for `seconds`.
-    async fn block_key_index(&self, provider: &Provider, index: usize, seconds: u64) {
-        let runtime_mutex = {
-            let map = self.inner.read().await;
-            map.get(provider).cloned()
-        };
-        if let Some(mutex) = runtime_mutex {
-            let mut runtime = mutex.lock().await;
-            let now = Self::now_day();
-            let Some(value) = runtime.state.keys.get(index).map(|k| k.credential.api_key.clone()) else { return };
-            for key in runtime.state.keys.iter_mut().filter(|k| k.credential.api_key == value) {
-                key.blocked_until = now + seconds;
-            }
-        }
-    }
-
-    async fn block_until_tomorrow(
-        &self,
-        provider: Provider,
-        api_key: &str,
-    ) {
-        let runtime_mutex = {
-            let map = self.inner.read().await;
-            map.get(&provider).cloned()
-        };
-
-        if let Some(mutex) = runtime_mutex {
-            let mut runtime = mutex.lock().await;
-            
-            if let Some(k) = runtime.state.keys.iter_mut().find(|k| k.credential.api_key == api_key) {
-                k.blocked_until = Self::next_day_timestamp();
-            }
         }
     }
 
@@ -617,108 +519,40 @@ impl ProviderManager {
         config: &ProviderConfig,
         credential: ApiCredential,
     ) {
-        let runtime_mutex = {
-            let map = self.inner.read().await;
-            map.get(provider).cloned()
-        };
-
-        if let Some(mutex) = runtime_mutex {
-            let mut runtime = mutex.lock().await;
-            runtime.state.keys.push(ApiKeyState {
+        if let Some(runtime) = self.runtime(provider).await {
+            runtime.keys.lock().await.keys.push(ApiKeyState {
                 credential,
                 daily_used: 0,
                 daily_limit: config.daily_limit,
                 blocked_until: 0,
-                last_reset_day: Self::current_day(),
+                last_reset_day: Self::now_secs() / 86400,
             });
         }
     }
-    
-    /// 1-based position of a key, for logs (never log the key itself).
-    async fn key_number(&self, provider: &Provider, api_key: &str) -> usize {
-        let map = self.inner.read().await;
-        let Some(mutex) = map.get(provider) else { return 0 };
-        let runtime = mutex.lock().await;
-        runtime.state.keys.iter().position(|k| k.credential.api_key == api_key).map(|i| i + 1).unwrap_or(0)
-    }
 
-    async fn count_key(
-        &self,
-        provider: &Provider,
-    ) -> usize {
-        let map = self.inner.read().await;
-        if let Some(mutex) = map.get(provider) {
-            let runtime = mutex.lock().await;
-            runtime.state.keys.len()
-        } else {
-            0
+    #[cfg(test)]
+    async fn count_key(&self, provider: &Provider) -> usize {
+        match self.runtime(provider).await {
+            Some(runtime) => runtime.keys.lock().await.keys.len(),
+            None => 0,
         }
     }
 
-    async fn next_key(
-        &self,
-        provider: &Provider,
-    ) -> Option<ApiCredential> {
-        let runtime_mutex = {
-            let map = self.inner.read().await;
-            map.get(provider).cloned()?
-        };
-
-        let mut runtime = runtime_mutex.lock().await;
-        let now = Self::now_day();
-        let today = Self::current_day();
-        let total = runtime.state.keys.len();
-
-        for _ in 0..total {
-            let idx = runtime.state.next_index % total;
-
-            runtime.state.next_index += 1;
-            if runtime.state.next_index >= total {
-                runtime.state.next_index = 0;
-            }
-
-            let key = &mut runtime.state.keys[idx];
-
-            if key.last_reset_day != today {
-                key.daily_used = 0;
-                key.blocked_until = 0;
-                key.last_reset_day = today;
-            }
-
-            if key.blocked_until > now {
-                continue;
-            }
-
-            if let Some(daily_limit) = key.daily_limit {
-                if key.daily_used >= daily_limit {
-                    continue;
-                }
-            }
-
-            key.daily_used += 1;
-            
-            return Some(key.credential.clone());
+    /// Block the key at `index` for `seconds`.
+    #[cfg(test)]
+    async fn block_key_index(&self, provider: &Provider, index: usize, seconds: u64) {
+        if let Some(runtime) = self.runtime(provider).await {
+            runtime.keys.lock().await.block(index, Self::now_secs() + seconds);
         }
-
-        None
     }
 
-    async fn record_failure(&self, provider: &Provider) {
-        let runtime_mutex = {
-            let map = self.inner.read().await;
-            map.get(provider).cloned()
-        };
-
-        if let Some(mutex) = runtime_mutex {
-            let mut runtime = mutex.lock().await;
-            
-            let circuit = &mut runtime.state.circuit;
-            
-            circuit.failure_count += 1;
-            circuit.last_failure_time = Self::now_day();
-
-            if circuit.failure_count >= 5 {
-                circuit.is_open = true;
+    /// Test helper: disable the first key holding `api_key` until tomorrow.
+    #[cfg(test)]
+    async fn block_until_tomorrow(&self, provider: Provider, api_key: &str) {
+        if let Some(runtime) = self.runtime(&provider).await {
+            let mut ring = runtime.keys.lock().await;
+            if let Some(index) = ring.keys.iter().position(|k| k.credential.api_key == api_key) {
+                ring.block(index, Self::next_day_timestamp());
             }
         }
     }
@@ -748,59 +582,70 @@ impl ProviderManager {
         }
     }
 
-    fn now_day() -> u64 {
+    fn now_secs() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_secs()
     }
 
-    fn current_day() -> u64 {
-        Self::now_day() / 86400
-    }
-    
     fn next_day_timestamp() -> u64 {
-        let now = Self::now_day();
-
-        ((now / 86400) + 1) * 86400
+        ((Self::now_secs() / 86400) + 1) * 86400
     }
 }
 
-impl Drop for ProviderGuard {
-    fn drop(&mut self) {
-        let provider = self.provider.clone();
-        let manager = self.manager.clone();
-
-        tokio::spawn(async move {
-            manager.release(&provider).await;
-        });
-    }
+/// Only errors that say the provider itself is unhealthy count towards the
+/// circuit breaker; a rejected request (HTTP 4xx, blocked prompt) does not.
+fn counts_for_circuit(error: &ProviderError) -> bool {
+    matches!(
+        error,
+        ProviderError::ClientResponse { .. }
+            | ProviderError::Unavailable { .. }
+            | ProviderError::InvalidResponse { .. }
+            | ProviderError::UnexpectedResponse
+    )
 }
 
 impl ProviderGuard {
+    async fn block_key(&self, index: usize, until: u64) {
+        self.runtime.keys.lock().await.block(index, until);
+    }
+
+    async fn record_success(&self) {
+        let mut ring = self.runtime.keys.lock().await;
+        ring.circuit.failure_count = 0;
+        ring.circuit.is_open = false;
+    }
+
+    async fn record_failure(&self) {
+        let mut ring = self.runtime.keys.lock().await;
+        ring.circuit.failure_count += 1;
+        ring.circuit.last_failure_time = ProviderManager::now_secs();
+        if ring.circuit.failure_count >= 5 {
+            ring.circuit.is_open = true;
+        }
+    }
+
     pub async fn call(
         self,
         req: ProviderRequest,
     ) -> Result<ProviderResponse, ProviderError> {
-        let max_keys = self.manager
-            .count_key(&self.provider)
-            .await;
+        let max_keys = self.runtime.keys.lock().await.keys.len();
+        let client = self.runtime.client.clone();
 
         // Use the key `acquire` already picked (and counted). Rotate to another key
         // only for key-level problems; the request itself (prompt, seed, voice) is
         // identical on every key, so which key answers doesn't change the result.
-        let mut next = Some(self.credential.clone());
+        let mut index = self.key_index;
+        let mut credential = self.credential.clone();
+        let mut tried = vec![index];
         let mut last_error = None;
         let mut transient_retries = 0;
 
         for _ in 0..max_keys.max(1) {
-            let Some(credential) = next.take() else {
-                break;
-            };
-
             // Overload/5xx: same answer on every key, so wait and retry the same
             // request a few times instead of burning keys or the job's attempts.
-            let mut result = self.client.call(&req, &credential).await;
+            let mut result = client.call(&req, &credential).await;
             while matches!(result, Err(ProviderError::Unavailable { .. })) && transient_retries < TRANSIENT_RETRIES {
                 let wait = transient_backoff(transient_retries);
                 transient_retries += 1;
@@ -809,49 +654,56 @@ impl ProviderGuard {
                     self.provider, transient_retries, TRANSIENT_RETRIES, wait
                 );
                 tokio::time::sleep(wait).await;
-                result = self.client.call(&req, &credential).await;
+                result = client.call(&req, &credential).await;
             }
 
             match result {
                 Ok(v) => {
-                    self.manager.record_success(&self.provider).await;
-                    return Ok(v)
-                },
+                    self.record_success().await;
+                    return Ok(v);
+                }
                 Err(e) => match &e {
                     // Rate-limited: skip this key briefly.
                     ProviderError::RequestExceeded { retry_after, .. } => {
-                        self.manager.block_key(&self.provider, &credential.api_key, *retry_after).await;
+                        self.block_key(index, ProviderManager::now_secs() + *retry_after).await;
                         last_error = Some(e);
                     }
                     // Invalid/revoked key: park it until tomorrow so it stops being picked.
                     ProviderError::RequestUnauthorized { .. } => {
                         eprintln!(
                             "🔴 [{}] key #{} rejected as unauthorized, disabled until tomorrow: {}",
-                            self.provider,
-                            self.manager.key_number(&self.provider, &credential.api_key).await,
-                            e,
+                            self.provider, index + 1, e,
                         );
-                        self.manager.block_until_tomorrow(self.provider.clone(), &credential.api_key).await;
+                        self.block_key(index, ProviderManager::next_day_timestamp()).await;
                         last_error = Some(e);
                     }
                     // This account can't serve the request; another key's account may.
                     ProviderError::KeyRejected { .. } => {
-                        self.manager.block_key(&self.provider, &credential.api_key, KEY_REJECTED_BLOCK_SECS).await;
+                        self.block_key(index, ProviderManager::now_secs() + KEY_REJECTED_BLOCK_SECS).await;
                         last_error = Some(e);
                     }
                     _ => {
-                        self.manager.record_failure(&self.provider).await;
+                        if counts_for_circuit(&e) {
+                            self.record_failure().await;
+                        }
                         return Err(e);
                     }
                 },
             }
-            next = self.manager.next_key(&self.provider).await;
+
+            let mut ring = self.runtime.keys.lock().await;
+            match ring.pick(ProviderManager::now_secs(), &tried) {
+                Some(next) => {
+                    index = next;
+                    credential = ring.keys[next].credential.clone();
+                    tried.push(next);
+                }
+                None => break,
+            }
         }
 
         Err(last_error.unwrap_or_else(|| ProviderError::AllKeysExhausted(self.provider.to_string())))
     }
-
-
 }
 
 impl ProviderResponse {
@@ -879,7 +731,7 @@ mod tests {
     impl ProviderClient for AlwaysFails {
         fn provider(&self) -> Provider { Provider::Gemini }
         fn config(&self) -> ProviderConfig {
-            ProviderConfig { daily_limit: None, retry_after: 5, reset_daily: false, reset_monthly: false, reset_time: None }
+            ProviderConfig { daily_limit: None, retry_after: 5 }
         }
         async fn call(&self, _: &ProviderRequest, _: &ApiCredential) -> Result<ProviderResponse, ProviderError> {
             Err(ProviderError::ClientResponse { client: "test".into(), error: "boom".into() })
@@ -902,7 +754,7 @@ mod tests {
     impl ProviderClient for PicksGoodKey {
         fn provider(&self) -> Provider { Provider::ElevenLabs }
         fn config(&self) -> ProviderConfig {
-            ProviderConfig { daily_limit: None, retry_after: 5, reset_daily: false, reset_monthly: false, reset_time: None }
+            ProviderConfig { daily_limit: None, retry_after: 5 }
         }
         async fn call(&self, _: &ProviderRequest, c: &ApiCredential) -> Result<ProviderResponse, ProviderError> {
             match c.api_key.as_str() {
@@ -948,7 +800,7 @@ mod tests {
     impl ProviderClient for Flaky {
         fn provider(&self) -> Provider { Provider::CFWorker }
         fn config(&self) -> ProviderConfig {
-            ProviderConfig { daily_limit: None, retry_after: 5, reset_daily: false, reset_monthly: false, reset_time: None }
+            ProviderConfig { daily_limit: None, retry_after: 5 }
         }
         async fn call(&self, _: &ProviderRequest, c: &ApiCredential) -> Result<ProviderResponse, ProviderError> {
             let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -992,7 +844,7 @@ mod tests {
     impl ProviderClient for NeedsAccount {
         fn provider(&self) -> Provider { Provider::CFWorker }
         fn config(&self) -> ProviderConfig {
-            ProviderConfig { daily_limit: None, retry_after: 5, reset_daily: false, reset_monthly: false, reset_time: None }
+            ProviderConfig { daily_limit: None, retry_after: 5 }
         }
         fn requires_account(&self) -> bool { true }
         async fn call(&self, _: &ProviderRequest, c: &ApiCredential) -> Result<ProviderResponse, ProviderError> {
@@ -1124,7 +976,7 @@ mod tests {
     }
 
     fn cfg() -> ProviderConfig {
-        ProviderConfig { daily_limit: None, retry_after: 5, reset_daily: false, reset_monthly: false, reset_time: None }
+        ProviderConfig { daily_limit: None, retry_after: 5 }
     }
 
     fn key(k: &str) -> ApiCredential {

@@ -67,9 +67,6 @@ impl ProviderClient for GeminiClient {
 
     fn config(&self) -> ProviderConfig {
         ProviderConfig {
-            reset_daily: true,
-            reset_monthly: false,
-            reset_time: Some(60),
             daily_limit: None,
             retry_after: 5,
         }

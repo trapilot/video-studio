@@ -74,9 +74,6 @@ impl ProviderClient for CFWorkerClient {
 
     fn config(&self) -> ProviderConfig {
         ProviderConfig {
-            reset_daily: true,
-            reset_monthly: false,
-            reset_time: Some(60),
             daily_limit: Some(100000),
             retry_after: 5,
         }

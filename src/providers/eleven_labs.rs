@@ -56,9 +56,6 @@ impl ProviderClient for ElevenLabsClient {
 
     fn config(&self) -> ProviderConfig {
         ProviderConfig {
-            reset_daily: false,
-            reset_monthly: true,
-            reset_time: None,
             daily_limit: None,
             retry_after: 5,
         }
