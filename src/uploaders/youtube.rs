@@ -103,8 +103,9 @@ impl YoutubeUploader {
 
         full_body.extend(format!("\r\n--{b}--\r\n", b = boundary).as_bytes());
 
-        let res = reqwest::Client::new()
+        let res = crate::helper::http_client()
             .post("https://www.googleapis.com/upload/youtube/v3/videos?uploadType=multipart&part=snippet,status")
+            .timeout(YOUTUBE_UPLOAD_TIMEOUT)
             .bearer_auth(access_token)
             .header("Content-Type", format!("multipart/related; boundary={}", boundary))
             .body(full_body)
@@ -123,6 +124,9 @@ impl YoutubeUploader {
         }
     }
 }
+
+/// Whole-request limit for the video upload (large body, slow links).
+const YOUTUBE_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
 
 /// YouTube rejects titles over 100 characters or containing angle brackets.
 fn youtube_title(title: &str) -> String {

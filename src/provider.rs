@@ -363,6 +363,10 @@ pub trait ProviderClient: Send + Sync {
         status: reqwest::StatusCode,
         body: &str,
     ) -> Result<(), ProviderError> {
+        if status.is_success() {
+            return Ok(());
+        }
+
         let code = status.as_u16();
 
         if self.is_auth_error(code, body) {
@@ -395,15 +399,11 @@ pub trait ProviderClient: Send + Sync {
             });
         }
 
-        if !status.is_success() {
-            return Err(ProviderError::Http {
-                provider: self.provider().to_string(),
-                status: code,
-                body: body.to_string(),
-            });
-        }
-
-        Ok(())
+        Err(ProviderError::Http {
+            provider: self.provider().to_string(),
+            status: code,
+            body: body.to_string(),
+        })
     }
 }
 

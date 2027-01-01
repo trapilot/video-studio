@@ -67,7 +67,7 @@ impl Uploader for TiktokUploader {
             }
         };
 
-        let init_res = reqwest::Client::new()
+        let init_res = crate::helper::http_client()
             .post("https://open.tiktokapis.com/v2/post/publish/video/init/")
             .bearer_auth(&self.access_token)
             .header(reqwest::header::CONTENT_TYPE, "application/json; charset=UTF-8")
@@ -89,7 +89,7 @@ impl Uploader for TiktokUploader {
             .as_str()
             .ok_or_else(|| format!("TikTok init: missing upload_url: {}", init_json))?;
 
-        let put_res = reqwest::Client::new()
+        let put_res = crate::helper::http_client()
             .put(upload_url)
             .header(reqwest::header::CONTENT_TYPE, "video/mp4")
             .header(reqwest::header::CONTENT_LENGTH, size.to_string())

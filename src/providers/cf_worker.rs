@@ -111,7 +111,7 @@ impl CFWorkerClient {
                     account_id
                 );
 
-                let res = reqwest::Client::new()
+                let res = crate::helper::http_client()
                     .post(url)
                     .bearer_auth(&credential.api_key)
                     .json(&payload)

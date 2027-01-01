@@ -169,6 +169,9 @@ async fn init_youtube_oauth(
     Ok(())
 }
 
+/// Limit for the two token requests to Google.
+const TOKEN_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 async fn exchange_youtube_auth_code(
     db: &Arc<DbManager>,
     oauth_token: OAuthToken,
@@ -179,8 +182,9 @@ async fn exchange_youtube_auth_code(
         .ok_or_else(|| "Missing auth_code".to_string())?;
 
 
-    let response = reqwest::Client::new()
+    let response = crate::helper::http_client()
         .post("https://oauth2.googleapis.com/token")
+        .timeout(TOKEN_REQUEST_TIMEOUT)
         .header("Content-Type", "application/x-www-form-urlencoded")
         .form(&[
             ("client_id", oauth_token.client_id.as_str()),
@@ -297,8 +301,9 @@ pub async fn refresh_youtube_token(
         .as_ref()
         .ok_or_else(|| "Missing refresh_token".to_string())?;
 
-    let response = reqwest::Client::new()
+    let response = crate::helper::http_client()
         .post("https://oauth2.googleapis.com/token")
+        .timeout(TOKEN_REQUEST_TIMEOUT)
         .header("Content-Type", "application/x-www-form-urlencoded")
         .form(&[
             ("client_id", oauth_token.client_id.as_str()),

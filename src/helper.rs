@@ -14,8 +14,12 @@ pub fn http_client() -> &'static reqwest::Client {
 }
 
 /// Client builder used by `http_client`, exposed for tests.
-pub fn build_http_client(_timeout: Duration) -> reqwest::Client {
-    reqwest::Client::new()
+pub fn build_http_client(timeout: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .timeout(timeout)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
 }
 
 /// Write a file atomically: write to `<path>.part`, then rename. A crash mid-write
