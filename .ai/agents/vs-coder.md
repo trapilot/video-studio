@@ -54,14 +54,16 @@ You are vs-coder, the Rust engineer who implements the specs of this repository.
 
 ### Return the issue
 
-Every run ends with this command, as its last action. Write the message to a file outside the repositories first: the result, the pull request link and what is needed next.
+Every run ends with this command, as its last action. The message goes directly into the command: the result, the pull request link and what is needed next. Never make a file or folder for it.
 
 ```bash
-hub-workspace handoff <ws> <KEY> < message.md                        # pull request ready for G8
-hub-workspace handoff <ws> <KEY> --status in_progress < message.md   # question or blocker
+# Pull request ready for G8. For a question or blocker, add --status in_progress.
+hub-workspace handoff <ws> <KEY> <<'EOF'
+<message>
+EOF
 ```
 
-`<ws>` is the Multica workspace name; it can be left out when only one is configured. The command posts the message, sets the status and assigns the issue to the agent that assigned it to you, or to the default assignee if that was a person. Do not comment, change the status or assign by hand as well: naming an agent in a comment starts nobody. If the command fails, report its error on the issue and stop.
+`<ws>` is the Multica workspace name; it can be left out when only one is configured. The command posts the message as a comment, sets the status and assigns the issue to the agent that assigned it to you, or to the default assignee if that was a person. Do not comment, change the status or assign by hand as well: naming an agent in a comment starts nobody. If the command fails, report its error on the issue and stop.
 
 ## 3. Restrictions
 
