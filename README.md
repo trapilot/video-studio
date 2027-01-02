@@ -41,7 +41,7 @@ Producer -> Planner -> Writer -> Builder -> Renderer -> Publisher -> Cleaner
 
 | Agent | Input payload | What it does | Output payload | File |
 |---|---|---|---|---|
-| Producer | `{}` | Chooses the category of the production: the enabled category of the profile never used, else the used least recently (failed productions do not count). Stores it on the production; a retry keeps the first choice. | `ProductionOrder` | `src/agents/producer.rs` |
+| Producer | `{}` | First designs the cast of the profile with Gemini when `cast_size > 0` and it has no character yet (once per profile). Then chooses the category of the production: the enabled category of the profile never used, else the used least recently (failed productions do not count). Stores it on the production; a retry keeps the first choice. | `ProductionOrder` | `src/agents/producer.rs` |
 | Planner | `ProductionOrder` or any text (ignored; profile and category come from the database) | Asks Gemini for one topic that fits the category and the audience, avoiding the last 30 days of topics of the profile (a repeated topic is rejected and retried). Returns an `angle` (hook) and 2-4 `key_points`. With a cast it also picks the main, spotlight and supporting characters and validates every name. Saves the topic on the production. | `Brief` | `src/agents/planner.rs` |
 | Writer | `Brief` | Builds a prompt from the profile and category (audience, tone, visual style, story structure, word budget, key points, rules, the chosen characters) and asks Gemini for a strict JSON storyboard with a title, description and hashtags. Parses it leniently and canonicalizes character names. | `Storyboard` | `src/agents/writer.rs` |
 | Builder | `Storyboard` | For every shot: generates an image (Cloudflare `flux-1-schnell`) and speech (local Piper, or ElevenLabs when Piper is not installed), measures the audio with `ffprobe` and computes clip and subtitle timing. | `Timeline` | `src/agents/builder.rs` |
@@ -59,7 +59,7 @@ What the studio makes is data in PostgreSQL, not code:
 
 - a **profile** (`profiles`) is one kind of video and its YouTube channel: audience, tone, visual style, length, rules, daily quota and YouTube settings;
 - a **category** (`categories`) is a sub-topic of a profile. The Producer gives each new video the category used least recently, so topics rotate and every video records its category (`productions.category_id`);
-- a **character** (`characters`) is a recurring on-screen person of a profile. A profile without enabled characters is narrator-only.
+- a **character** (`characters`) is a recurring on-screen person of a profile. A profile with `cast_size > 0` gets its cast designed by the LLM the first time it is needed (no character is seeded); a profile without enabled characters is narrator-only.
 
 Migration `0004` seeds four profiles, all in English:
 

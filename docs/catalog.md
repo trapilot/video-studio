@@ -28,6 +28,8 @@ Migration `0004` seeds four profiles: `kids_life_skills` (enabled, Bin's family,
 | `youtube_category` | YouTube category id (`27` Education, `24` Entertainment, `28` Science & Technology). | Publisher |
 | `productions_per_day` | Videos per day for this profile (0 = none). | Scheduler |
 | `youtube_account` | `oauth_tokens.provider` of the YouTube login it publishes with: `youtube`, or `youtube_<suffix>` (lowercase letters and digits). Profiles may share an account. | Scheduler, Publisher |
+| `cast_size` | Characters the LLM designs for this profile (0 to 6). 0 = narrator-only, no cast is designed. | Producer |
+| `cast_brief` | Who the cast should be, given to the LLM when it designs the cast. | Producer |
 | `made_for_kids` | YouTube "made for kids" flag. Must be `true` for content aimed at children. | Publisher |
 
 ### `categories`
@@ -77,6 +79,14 @@ The active profile is checked at startup and every job checks its own profile. A
 - if any character is enabled, at least one enabled character has `spotlight = true`.
 
 The database also refuses a bad slug, a bad range, a duplicate `(profile_id, name)` and a category or character of an unknown profile.
+
+## The cast is designed, not seeded
+
+No character is seeded. When a production starts for a profile with `cast_size > 0` and **no character row at all** (enabled or not), the Producer asks Gemini once to design `cast_size` characters from the profile and its `cast_brief`, and stores them (the first is the main character). Later productions, and retries, reuse them: the paid call happens once per profile.
+
+- Disabling characters never triggers a new cast.
+- Deleting **every** character row of a profile makes the next production design a fresh cast.
+- To use your own cast, insert the characters before the first production (see below); the Producer then leaves them alone.
 
 ## SQL examples
 

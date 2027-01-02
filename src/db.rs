@@ -658,6 +658,8 @@ impl DbManager {
             made_for_kids: bool,
             productions_per_day: i32,
             youtube_account: String,
+            cast_size: i32,
+            cast_brief: String,
         }
 
         let row = sqlx::query_as::<_, Row>(
@@ -665,7 +667,7 @@ impl DbManager {
             SELECT id, enabled, name, format, audience, tone, topic_brief, language,
                    visual_style, duration_min, duration_max, shot_min, shot_max,
                    content_rules, publish_description, publish_tags, youtube_category,
-                   made_for_kids, productions_per_day, youtube_account
+                   made_for_kids, productions_per_day, youtube_account, cast_size, cast_brief
             FROM profiles
             WHERE id = $1
             "#,
@@ -700,6 +702,8 @@ impl DbManager {
         let s1 = u8::try_from(row.shot_max).map_err(|_| bad("shot_max", row.shot_max))?;
         let per_day = u32::try_from(row.productions_per_day).map_err(|_| bad("productions_per_day", row.productions_per_day))?;
 
+        let cast_size = u8::try_from(row.cast_size).map_err(|_| bad("cast_size", row.cast_size))?;
+
         Ok(Some(StudioProfile {
             id: row.id,
             enabled: row.enabled,
@@ -713,8 +717,8 @@ impl DbManager {
             duration_secs: (d0, d1),
             shot_count: (s0, s1),
             productions_per_day: per_day,
-            cast_size: 0,
-            cast_brief: String::new(),
+            cast_size,
+            cast_brief: row.cast_brief,
             content_rules: row.content_rules,
             publish: PublishProfile {
                 description: row.publish_description,
@@ -843,14 +847,65 @@ impl DbManager {
         Ok(rows.into_iter().collect())
     }
 
-    pub async fn count_characters(&self, _profile_id: &str) -> Result<i64, sqlx::Error> {
-        Ok(0)
+    /// All character rows of a profile, enabled or not.
+    pub async fn count_characters(&self, profile_id: &str) -> Result<i64, sqlx::Error> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM characters WHERE profile_id = $1")
+            .bind(profile_id)
+            .fetch_one(&self.pool)
+            .await
     }
 
     /// Store a designed cast when the profile has no character row at all.
     /// Returns whether this call stored it.
-    pub async fn insert_cast_if_empty(&self, _profile_id: &str, _cast: &[Character]) -> Result<bool, sqlx::Error> {
-        Ok(false)
+    pub async fn insert_cast_if_empty(&self, profile_id: &str, cast: &[Character]) -> Result<bool, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        let existing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM characters WHERE profile_id = $1")
+            .bind(profile_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if existing > 0 {
+            tx.commit().await?;
+            return Ok(false);
+        }
+        let now = chrono::Utc::now().timestamp();
+        for c in cast {
+            sqlx::query(
+                r#"
+                INSERT INTO characters (profile_id, enabled, spotlight, sort_order, name, nickname,
+                    voice_id, birth_year, role, family_role, story_function, profession, topic_domain,
+                    catchphrase, speaking_style, visual_template, strengths, weaknesses, core_values,
+                    relationship_prompt, personality_prompt, created_at, updated_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
+                    $18, $19, $20, $21, $22, $22)
+                "#,
+            )
+            .bind(profile_id)
+            .bind(c.enabled)
+            .bind(c.spotlight)
+            .bind(c.sort_order)
+            .bind(&c.name)
+            .bind(&c.nickname)
+            .bind(&c.voice_id)
+            .bind(c.birth_year)
+            .bind(&c.role)
+            .bind(&c.family_role)
+            .bind(&c.story_function)
+            .bind(&c.profession)
+            .bind(&c.topic_domain)
+            .bind(&c.catchphrase)
+            .bind(&c.speaking_style)
+            .bind(&c.visual_template)
+            .bind(&c.strengths)
+            .bind(&c.weaknesses)
+            .bind(&c.core_values)
+            .bind(&c.relationship_prompt)
+            .bind(&c.personality_prompt)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub async fn agent_is_busy(

@@ -265,7 +265,7 @@ Agents use `manager.acquire(&Provider::X)` then `guard.call(request)`. `acquire`
 
 ## Profiles
 
-A `StudioProfile` is one kind of video, loaded from the database with its characters (`DbManager::load_profile`). The catalog (columns, validation, SQL examples) is documented in `docs/catalog.md`. Migration `0004` seeds `kids_life_skills` and `whodunit` (enabled) and `kids_english` and `cultivation_saga` (disabled).
+A `StudioProfile` is one kind of video, loaded from the database with its characters (`DbManager::load_profile`). The catalog (columns, validation, SQL examples) is documented in `docs/catalog.md`. No character is seeded: `profiles.cast_size` and `cast_brief` tell the Producer to design the cast once (`agents/casting.rs`: `build_cast_prompt`, `cast_from_llm_json`, `ensure_cast`; `DbManager::count_characters`, `insert_cast_if_empty`, which locks the profile row). Migration `0004` seeds `kids_life_skills` and `whodunit` (enabled) and `kids_english` and `cultivation_saga` (disabled).
 
 - Every profile with `enabled = TRUE` produces videos; startup stops if none is enabled or one is invalid. `STUDIO_PROFILE` is gone.
 - Each profile publishes with its own YouTube login, `profiles.youtube_account` (`oauth_tokens.provider`), and has its own `productions_per_day`.

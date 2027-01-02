@@ -18,6 +18,13 @@ impl Agent for ProducerAgent {
         let profile = job_profile(state, job).await?;
         let db = &state.services.db;
 
+        // The cast is designed once per profile, before the Planner needs it.
+        super::casting::ensure_cast(db, &profile, |system, prompt| async move {
+            super::llm::generate_json(state, &system, &prompt, Some(0.9)).await
+        })
+        .await
+        .map_err(AgentError::Execute)?;
+
         let category_id = resolve_category(db, &job.production_id, &profile.id)
             .await
             .map_err(AgentError::Execute)?;

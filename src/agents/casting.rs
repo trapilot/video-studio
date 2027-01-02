@@ -7,23 +7,149 @@ use crate::db::DbManager;
 use crate::entities::*;
 
 /// System and user prompt that ask the LLM for the cast of `profile`.
-pub fn build_cast_prompt(_profile: &StudioProfile) -> (String, String) {
-    (String::new(), String::new())
+pub fn build_cast_prompt(profile: &StudioProfile) -> (String, String) {
+    let system = format!(
+        r#"You design the recurring cast of an animated video channel.
+
+CHANNEL
+- Name: {name}
+- Format: {format}
+- Audience: {audience}
+- Tone: {tone}
+- Language: {language}
+- Visual style: {style}
+
+CAST BRIEF
+{brief}
+
+Design exactly {n} characters for this channel.
+
+RULES
+1. Return exactly {n} characters.
+2. In the whole cast exactly one has "spotlight": true (the main character); all others are false.
+3. Names are short, easy to say and distinct from each other, never "Narrator".
+4. "visual_template" describes the face, hair and clothes in the visual style above, contains the placeholder {{age}} where the age belongs, and has no written words.
+5. Every text field is written in {language}.
+6. "relationship_prompt" names the other characters and says how this one relates to each.
+
+Return only this JSON, "age" being a whole number of years:
+{{"characters": [{{"name": "", "nickname": "", "spotlight": false, "age": 0, "role": "", "family_role": "", "story_function": "", "profession": "", "topic_domain": "", "catchphrase": "", "speaking_style": "", "visual_template": "", "strengths": "", "weaknesses": "", "core_values": "", "relationship_prompt": "", "personality_prompt": ""}}]}}"#,
+        name = profile.name,
+        format = profile.format,
+        audience = profile.audience,
+        tone = profile.tone,
+        language = profile.language,
+        style = profile.visual_style,
+        brief = profile.cast_brief,
+        n = profile.cast_size,
+    );
+    let prompt = format!("Design the cast of {} now: {} characters.", profile.name, profile.cast_size);
+    (system, prompt)
+}
+
+/// One character as the LLM writes it. Missing fields take their defaults.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct Drafted {
+    name: String,
+    nickname: String,
+    spotlight: bool,
+    age: serde_json::Value,
+    role: String,
+    family_role: String,
+    story_function: String,
+    profession: String,
+    topic_domain: String,
+    catchphrase: String,
+    speaking_style: String,
+    visual_template: String,
+    strengths: String,
+    weaknesses: String,
+    core_values: String,
+    relationship_prompt: String,
+    personality_prompt: String,
+}
+
+#[derive(serde::Deserialize)]
+struct Answer {
+    characters: Vec<Drafted>,
 }
 
 /// Parse the LLM's answer into the cast of `profile`, or say why it cannot be used.
-pub fn cast_from_llm_json(_profile: &StudioProfile, _text: &str, _current_year: i32) -> Result<Vec<Character>, String> {
-    Ok(vec![])
+pub fn cast_from_llm_json(profile: &StudioProfile, text: &str, current_year: i32) -> Result<Vec<Character>, String> {
+    let answer: Answer = serde_json::from_str(crate::helper::extract_json(text))
+        .map_err(|e| format!("cast answer is not valid JSON: {}", e))?;
+    let size = profile.cast_size as usize;
+
+    let mut cast: Vec<Character> = answer
+        .characters
+        .into_iter()
+        .filter(|d| !d.name.trim().is_empty())
+        .take(size)
+        .enumerate()
+        .map(|(i, d)| {
+            let t = |s: String| s.trim().to_string();
+            let age = d.age.as_i64().filter(|a| *a > 0 && *a < 200);
+            Character {
+                enabled: true,
+                spotlight: d.spotlight,
+                sort_order: i as i32 + 1,
+                name: t(d.name),
+                nickname: t(d.nickname),
+                voice_id: String::new(),
+                birth_year: age.map(|a| current_year - a as i32),
+                role: t(d.role),
+                family_role: t(d.family_role),
+                story_function: t(d.story_function),
+                profession: t(d.profession),
+                topic_domain: t(d.topic_domain),
+                catchphrase: t(d.catchphrase),
+                speaking_style: t(d.speaking_style),
+                visual_template: t(d.visual_template),
+                strengths: t(d.strengths),
+                weaknesses: t(d.weaknesses),
+                core_values: t(d.core_values),
+                relationship_prompt: t(d.relationship_prompt),
+                personality_prompt: t(d.personality_prompt),
+            }
+        })
+        .collect();
+
+    if cast.len() < size {
+        return Err(format!("the LLM designed {} usable characters, {} are needed", cast.len(), size));
+    }
+
+    // Exactly one main character: the first one marked, else the first one.
+    let main = cast.iter().position(|c| c.spotlight).unwrap_or(0);
+    for (i, c) in cast.iter_mut().enumerate() {
+        c.spotlight = i == main;
+    }
+
+    let mut checked = profile.clone();
+    checked.cast = cast.clone();
+    checked.validate()?;
+    Ok(cast)
 }
 
 /// Design and store the cast when the profile needs one and has no character
 /// row at all. Returns whether this call stored a cast. `design` is the LLM call.
-pub async fn ensure_cast<F, Fut>(_db: &DbManager, _profile: &StudioProfile, _design: F) -> Result<bool, String>
+pub async fn ensure_cast<F, Fut>(db: &DbManager, profile: &StudioProfile, design: F) -> Result<bool, String>
 where
     F: FnOnce(String, String) -> Fut,
     Fut: Future<Output = Result<String, String>>,
 {
-    Ok(false)
+    if profile.cast_size == 0 || db.count_characters(&profile.id).await.map_err(|e| e.to_string())? > 0 {
+        return Ok(false);
+    }
+    println!("🎬 [Producer] Designing the cast of {} ({} characters)...", profile.id, profile.cast_size);
+    let (system, prompt) = build_cast_prompt(profile);
+    let answer = design(system, prompt).await?;
+    let cast = cast_from_llm_json(profile, &answer, chrono::Datelike::year(&chrono::Utc::now()))?;
+    let stored = db.insert_cast_if_empty(&profile.id, &cast).await.map_err(|e| e.to_string())?;
+    if stored {
+        println!("🎬 [Producer] Cast: {}", cast.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", "));
+    }
+    Ok(stored)
 }
 
 #[cfg(test)]

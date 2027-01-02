@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS profiles (
     made_for_kids BOOLEAN NOT NULL,
     productions_per_day INTEGER NOT NULL DEFAULT 3 CHECK (productions_per_day >= 0),
     youtube_account TEXT NOT NULL DEFAULT 'youtube' CHECK (youtube_account ~ '^youtube(_[a-z0-9]+)*$'),
+    cast_size INTEGER NOT NULL DEFAULT 0 CHECK (cast_size BETWEEN 0 AND 6),
+    cast_brief TEXT NOT NULL DEFAULT '',
     created_at BIGINT NOT NULL,
     updated_at BIGINT NOT NULL,
     CHECK (duration_min > 0 AND duration_min <= duration_max AND duration_max <= 600),
