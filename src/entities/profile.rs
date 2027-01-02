@@ -81,7 +81,42 @@ impl StudioProfile {
 
     /// Check the data a database row set can get wrong. Errors start with `profile {id}: `.
     pub fn validate(&self) -> Result<(), String> {
-        Err("validation is not implemented".to_string())
+        let fail = |msg: String| Err(format!("profile {}: {}", self.id, msg));
+
+        if self.id.is_empty() || !self.id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+            return fail("id must be a non-empty lowercase slug ([a-z0-9_])".to_string());
+        }
+        if self.duration_secs.0 == 0 || self.duration_secs.0 > self.duration_secs.1 {
+            return fail(format!("bad duration {:?}", self.duration_secs));
+        }
+        if self.shot_count.0 == 0 || self.shot_count.0 > self.shot_count.1 {
+            return fail(format!("bad shot count {:?}", self.shot_count));
+        }
+
+        for c in &self.cast {
+            if c.name.trim().is_empty() {
+                return fail("a character has an empty name".to_string());
+            }
+            if c.name == NARRATOR || c.nickname == NARRATOR {
+                return fail(format!("\"{}\" is reserved for narration (character {})", NARRATOR, c.name));
+            }
+        }
+
+        // Names and nicknames must all be distinct, or "who is speaking" becomes ambiguous.
+        for (i, c) in self.cast.iter().enumerate() {
+            for other in &self.cast[i + 1..] {
+                let clash = c.answers_to(&other.name)
+                    || (!other.nickname.is_empty() && c.answers_to(&other.nickname));
+                if clash {
+                    return fail(format!("name/nickname of \"{}\" clashes with \"{}\"", other.name, c.name));
+                }
+            }
+        }
+
+        if self.has_cast() && !self.enabled_cast().any(|c| c.spotlight) {
+            return fail("cast has no enabled character with `spotlight` (needed for the main character)".to_string());
+        }
+        Ok(())
     }
 }
 
