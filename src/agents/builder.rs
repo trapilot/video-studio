@@ -70,7 +70,7 @@ impl Agent for BuilderAgent {
 
         let timeline: Timeline = self.execute(
                 &state,
-                profile,
+                profile.clone(),
                 &storyboard,
                 output_path,
             )
@@ -93,7 +93,7 @@ impl BuilderAgent {
     async fn execute(
         &self,
         state: &Arc<AppState>,
-        profile: &'static StudioProfile,
+        profile: Arc<StudioProfile>,
         storyboard: &Storyboard,
         target_path: String
     ) -> Result<Timeline, String> {
@@ -107,6 +107,7 @@ impl BuilderAgent {
             let providers = state.services.providers.clone();
             let config = state.config.clone();
             let target_path = target_path.clone();
+            let profile = profile.clone();
 
             {
                 tasks.spawn(async move {
@@ -118,7 +119,7 @@ impl BuilderAgent {
                     
                     if !exists_image {
                         text_to_image(
-                            shot.image_prompt(profile),
+                            shot.image_prompt(&profile),
                             seed,
                             assets.clone(),
                             config.clone(),
@@ -130,7 +131,7 @@ impl BuilderAgent {
                         text_to_audio(
                             shot.dialogues.clone(),
                             assets.clone(),
-                            profile,
+                            &profile,
                             config.clone(),
                             providers.clone()
                         ).await.map_err(|e| format!("Shot {} audio: {}", shot.shot_id, e))?;
@@ -201,13 +202,20 @@ impl BuilderAgent {
             });
         }
 
-        Ok(Timeline {
-            title: storyboard.title.clone(),
-            final_path: format!("{}/final_video.mp4", &target_path),
-            video_path: format!("{}/video.mp4", &target_path),
-            subtitle_path: format!("{}/subtitle.ass", &target_path),
-            clips,
-        })
+        Ok(timeline_from(storyboard, clips, &target_path))
+    }
+}
+
+/// The Timeline handed to the Renderer; carries the publish metadata of the storyboard.
+fn timeline_from(storyboard: &Storyboard, clips: Vec<Clip>, output: &str) -> Timeline {
+    Timeline {
+        title: storyboard.title.clone(),
+        final_path: format!("{}/final_video.mp4", output),
+        video_path: format!("{}/video.mp4", output),
+        subtitle_path: format!("{}/subtitle.ass", output),
+        clips,
+        description: storyboard.description.clone(),
+        hashtags: storyboard.hashtags.clone(),
     }
 }
 
@@ -312,7 +320,7 @@ impl TtsEngine {
 async fn text_to_audio(
     dialogues: Vec<Dialogue>,
     assets: ShotAssets,
-    profile: &'static StudioProfile,
+    profile: &StudioProfile,
     config: Arc<config::Config>,
     providers: Arc<provider::ProviderManager>,
 ) -> Result<(), String> {
@@ -320,7 +328,7 @@ async fn text_to_audio(
         return Err("Shot has no dialogue".to_string());
     }
 
-    let engine = TtsEngine::detect(profile.language);
+    let engine = TtsEngine::detect(&profile.language);
     let final_path = assets.audio_path.clone();
     let root_path = assets.root_path.clone();
     let count = dialogues.len();
@@ -512,6 +520,20 @@ pub fn stable_seed(s: &str) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn timeline_carries_metadata() {
+        let board: Storyboard = serde_json::from_str(
+            r#"{"title":"Stars","description":"Why stars twinkle.","hashtags":["Space","kids"],"shots":[]}"#,
+        ).unwrap();
+        let timeline = super::timeline_from(&board, vec![], "out");
+        assert_eq!(timeline.title, "Stars");
+        assert_eq!(timeline.final_path, "out/final_video.mp4");
+        assert_eq!(timeline.video_path, "out/video.mp4");
+        assert_eq!(timeline.subtitle_path, "out/subtitle.ass");
+        assert_eq!(timeline.description, "Why stars twinkle.");
+        assert_eq!(timeline.hashtags, vec!["Space", "kids"]);
+    }
+
     use super::*;
 
     #[test]

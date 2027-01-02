@@ -1,6 +1,6 @@
 # Video Studio
 
-Video Studio is an autonomous studio that produces short vertical videos of any kind you define and publishes them to YouTube Shorts. Kids stories, explainers and product promos all run through the same pipeline. Only the **studio profile** changes.
+Video Studio is an autonomous studio that produces short vertical videos of any kind you define and publishes them to YouTube Shorts. Kids stories, mysteries and explainers all run through the same pipeline. Only the **studio profile** changes.
 
 It runs as a job queue. A **production** is one video from topic to upload, made of a chain of jobs. A scheduler creates a production, and a chain of agents (Planner, Writer, Builder, Renderer, Publisher, Cleaner) each pick up one job, do one piece of work and hand the result to the next agent. Everything is stored in PostgreSQL, so a crash or an API failure resumes where it stopped.
 
@@ -32,7 +32,7 @@ Producer -> Planner -> Writer -> Builder -> Renderer -> Publisher -> Cleaner
            Brief  Storyboard  Timeline  FinalCut  DistributionReport
 ```
 
-- **Scheduler** (`Studio::start_scheduler`, `src/studio.rs`): every 30 seconds, if no Planner job is pending or processing and fewer than `config.productions_per_day` productions were created today (local day), it creates a production for the active profile and its first job.
+- **Scheduler** (`Studio::start_scheduler`, `src/studio.rs`): every 30 seconds, if no Producer or Planner job is pending or processing and it picks one enabled profile (`studio::choose_profile`) and creates a production for it with its first job, addressed to the Producer. A profile is eligible when its YouTube account is logged in and it made fewer than its `productions_per_day` videos today (local day); the one with the fewest videos today, then the oldest last production, goes first.
 - **Dispatch loop** (`Studio::dispatch`): claims the oldest runnable job with `db.claim_job()` and runs it in the agent's `AgentPool`. If the pool is full, the job is released with its retry count untouched.
 - **Agent pools** (concurrency per agent): Planner 10, Writer 2, Builder 1, Renderer 1, Publisher 2, Cleaner 1, Producer 1.
 - **Handoff**: an agent finishes by calling `db.handoff_job(job, next_agent, payload)`. That creates the next job with a JSON payload and marks the current job completed. Agents never call each other.
@@ -41,125 +41,48 @@ Producer -> Planner -> Writer -> Builder -> Renderer -> Publisher -> Cleaner
 
 | Agent | Input payload | What it does | Output payload | File |
 |---|---|---|---|---|
-| Producer | none | Placeholder. The scheduler creates the production and a job already addressed to the Planner (parent `producer`), so the Producer agent never receives a job today. | none | `src/agents/producer.rs` |
-| Planner | any (ignored; the profile comes from the production) | Asks Gemini for one topic that fits the profile, avoiding the last 30 days of topics of the same profile. With a cast it also picks the main, spotlight and supporting characters and validates every name. Saves the topic on the production. | `Brief` | `src/agents/planner.rs` |
-| Writer | `Brief` | Builds a prompt from the profile (format, audience, tone, visual style, rules, cast) and asks Gemini for a strict JSON storyboard. Parses it leniently. | `Storyboard` | `src/agents/writer.rs` |
+| Producer | `{}` | First designs the cast of the profile with Gemini when `cast_size > 0` and it has no character yet (once per profile). Then chooses the category of the production: the enabled category of the profile never used, else the used least recently (failed productions do not count). Stores it on the production; a retry keeps the first choice. | `ProductionOrder` | `src/agents/producer.rs` |
+| Planner | `ProductionOrder` or any text (ignored; profile and category come from the database) | Asks Gemini for one topic that fits the category and the audience, avoiding the last 30 days of topics of the profile (a repeated topic is rejected and retried). Returns an `angle` (hook) and 2-4 `key_points`. With a cast it also picks the main, spotlight and supporting characters and validates every name. Saves the topic on the production. | `Brief` | `src/agents/planner.rs` |
+| Writer | `Brief` | Builds a prompt from the profile and category (audience, tone, visual style, story structure, word budget, key points, rules, the chosen characters) and asks Gemini for a strict JSON storyboard with a title, description and hashtags. Parses it leniently and canonicalizes character names. | `Storyboard` | `src/agents/writer.rs` |
 | Builder | `Storyboard` | For every shot: generates an image (Cloudflare `flux-1-schnell`) and speech (local Piper, or ElevenLabs when Piper is not installed), measures the audio with `ffprobe` and computes clip and subtitle timing. | `Timeline` | `src/agents/builder.rs` |
 | Renderer | `Timeline` | Renders one clip per shot, joins them with `xfade`/`acrossfade`, burns in ASS subtitles. | `FinalCut` | `src/agents/renderer.rs` |
-| Publisher | `FinalCut` | Uploads `final_video.mp4` to every registered uploader (YouTube today) using the profile's publish data. | `DistributionReport` | `src/agents/publisher.rs` |
+| Publisher | `FinalCut` | Uploads `final_video.mp4` to every registered uploader (YouTube today). The description and tags merge the video's own (from the Writer) with the profile's publish data. | `DistributionReport` | `src/agents/publisher.rs` |
 | Cleaner | `DistributionReport` | Logs upload errors, deletes the per-shot files and the un-subtitled `video.mp4` (unless `cleanup.keep_intermediates`), completes its job and marks the production `completed`. | none | `src/agents/cleaner.rs` |
 
 Payload types live in `src/entities/storyboard.rs` (`Brief`, `Storyboard`, `Timeline`, `FinalCut`) and `src/uploader.rs` (`DistributionReport`). See [AGENTS.md](AGENTS.md) for JSON examples and the full contract of each agent.
 
 ---
 
-## Studio profiles
+## Studio profiles, categories and characters
 
-A `StudioProfile` (`src/entities/profile.rs`) describes one kind of video: what it is, who it is for, how it looks and sounds, how long it is, which rules apply and how it is published. Profiles are static Rust data in the `PROFILES` array. The recurring cast is not part of the struct. It is loaded from data files (see [Characters](#characters)).
+What the studio makes is data in PostgreSQL, not code:
 
-### Fields
+- a **profile** (`profiles`) is one kind of video and its YouTube channel: audience, tone, visual style, length, rules, daily quota and YouTube settings;
+- a **category** (`categories`) is a sub-topic of a profile. The Producer gives each new video the category used least recently, so topics rotate and every video records its category (`productions.category_id`);
+- a **character** (`characters`) is a recurring on-screen person of a profile. A profile with `cast_size > 0` gets its cast designed by the LLM the first time it is needed (no character is seeded); a profile without enabled characters is narrator-only.
 
-| Field | Type | Meaning |
-|---|---|---|
-| `id` | `&str` | Stable slug (`kids_edu`). Used in `STUDIO_PROFILE`, `data/characters/<id>/` and topic dedup. Lowercase letters, digits and `_` only (checked by a test). Never rename it after producing videos. |
-| `name` | `&str` | Human-readable show or channel name. Shown in the startup log and given to the LLM. |
-| `format` | `&str` | What the video is, as a phrase that completes "producing ...". Also used as the production task text. |
-| `audience` | `&str` | Who watches it. |
-| `tone` | `&str` | Voice and mood. |
-| `topic_brief` | `&str` | What the Planner comes up with each run ("Create {topic_brief}"). |
-| `language` | `&str` | Language for all spoken and written content. |
-| `visual_style` | `&str` | Art style placed first in every image prompt, so all shots look consistent. |
-| `duration_secs` | `(u16, u16)` | Target total length in seconds (min, max), given to the Writer. |
-| `shot_count` | `(u8, u8)` | Number of shots (min, max), given to the Writer. |
-| `content_rules` | `&[&str]` | Extra rules appended to the Writer prompt (safety, brand, factual constraints). |
-| `publish` | `PublishProfile` | `description`, `tags`, `youtube_category`, `made_for_kids`. |
+Migration `0004` seeds four profiles, all in English:
 
-### Built-in profiles
+| id | Video | Enabled | YouTube account | Cast |
+|---|---|---|---|---|
+| `kids_life_skills` | Bin's Life Skills: short animated stories that teach young children one everyday life skill (6 categories) | yes | `youtube` | Bin's family |
+| `whodunit` | Spot the Suspect: short mysteries with 3-4 suspects and visual clues; the viewer guesses the culprit (6 categories) | yes | `youtube_mystery` | none (detective narrator) |
+| `kids_english` | Bin Learns English: short stories that teach a few English words or one phrase (6 categories) | no | `youtube_english` | Bin's family |
+| `cultivation_saga` | Cultivation Saga: long xianxia fantasy episodes (3 categories) | no | `youtube_cultivation` | none |
 
-| id | Name | Format | Cast | YouTube category | Made for kids |
-|---|---|---|---|---|---|
-| `kids_edu` (default) | Bin's Family Adventures | Animated educational story for children aged 4-8, told by a family cast | `data/characters/kids_edu/` (4 files) | 27 (Education) | yes |
-| `explainer` | Quick Explainers | Narrated explainer of one idea in under a minute, for curious adults and teenagers | none (narrator-only) | 28 (Science & Technology) | no |
+`cultivation_saga` is stored for later: the pipeline still makes vertical 9:16 videos of at most 10 minutes, and true long-form 16:9 episodes with continuity between episodes are a separate task.
 
-### Selecting a profile
+Every enabled profile produces videos, each to its own YouTube channel, and the scheduler alternates between them. To turn a type on or off: `UPDATE profiles SET enabled = TRUE WHERE id = 'kids_english';` and restart. The catalog is read by every job, so adding a character, retiring a category or creating a new video type is a SQL statement with no rebuild. Column reference, how each field reaches the prompts, validation rules and SQL examples: [docs/catalog.md](docs/catalog.md).
 
-```bash
-STUDIO_PROFILE=explainer cargo run
-```
-
-- Unset or empty: `kids_edu`.
-- Unknown id: startup stops with an error that lists the known ids.
-- `STUDIO_PROFILE` only decides the profile of **new** productions. Each production stores its profile id in `productions.profile`, and every agent reads it back with `agent::job_profile`, so in-flight work keeps the profile it started with.
-
-The startup banner shows what is active:
+The startup log lists what is active:
 
 ```text
-🚀 Video Studio v0.1.0 | profile: explainer (Quick Explainers) | cast: narrator only
+🚀 Video Studio v0.1.0
+   🎬 kids_life_skills (Bin's Life Skills) | 3/day | YouTube: youtube | categories: 6 | cast: Quốc Khánh, Hoàng Yến, Nam, Diễm Sương
+   🎬 whodunit (Spot the Suspect) | 3/day | YouTube: youtube_mystery | categories: 6 | cast: narrator only
 ```
 
----
-
-## Characters
-
-The cast is data, not code. One TOML file per character in `data/characters/<profile_id>/` (override the root with `STUDIO_DATA_DIR`). Files are loaded once at startup, so adding or editing a character needs a restart but no rebuild. Only `name` is required. Unknown fields, duplicate names or nicknames, a cast without a `spotlight = true` character and a folder that matches no profile id all stop startup with the file path and the reason. A profile without a folder, or without enabled characters, is narrator-only (the Writer uses the speaker `Narrator`).
-
-```toml
-# data/characters/study_buddies/01_mia.toml
-name = "Mia"
-nickname = "Mimi"
-spotlight = true
-birth_year = 2018
-personality_prompt = "A curious girl who asks why before every experiment."
-visual_template = "a 3D cartoon girl, age {age}, curly brown hair, green raincoat"
-```
-
-Full field reference, validation rules and where each field is used: [data/characters/README.md](data/characters/README.md).
-
----
-
-## Create a new video type
-
-1. Open `src/entities/profile.rs`.
-2. Pick an `id`: a short lowercase slug such as `product_promo`. It becomes a folder name and a database value, so choose it once.
-3. Write `format`, `audience`, `tone` and `topic_brief` as prompt-ready phrases. They are pasted into the LLM prompts as they are.
-4. Write a `visual_style` that works as a prefix for every image prompt: medium, lighting, composition. Mention "no text" if you do not want garbled lettering (the image prompt already ends with "no text, no captions, no logos").
-5. Set `duration_secs` and `shot_count`. Keep them consistent: a Writer shot is about 3-5 seconds of speech.
-6. Add `content_rules`: short imperative sentences for what must always or never happen.
-7. Decide on a cast. For a cast, create `data/characters/<id>/` with one `.toml` file per character (at least one with `spotlight = true`). For narrator-only, create nothing.
-8. Fill in `publish`. Set `made_for_kids: true` for anything aimed at children.
-9. Append the profile to `PROFILES`, then run `cargo check` and `cargo test` (a test validates ids, durations and shot counts of every profile).
-10. Try it with `STUDIO_PROFILE=<id> cargo run`. This spends API credits and publishes publicly, see [Quick start](#quick-start).
-
-### Example: a narrator-only profile
-
-```rust
-StudioProfile {
-    id: "product_promo",
-    name: "Gadget Spotlight",
-    format: "a punchy 30 second vertical promo video for a consumer gadget",
-    audience: "young adults who shop online",
-    tone: "energetic, upbeat, persuasive but honest",
-    topic_brief: "a single everyday gadget or accessory and the one problem it solves",
-    language: "English",
-    visual_style: "clean studio product photograph, soft gradient background, dramatic lighting",
-    duration_secs: (25, 35),
-    shot_count: (6, 9),
-    content_rules: &[
-        "Open with the problem in the first shot.",
-        "Name one concrete benefit per shot.",
-        "Do not invent prices, discounts or statistics.",
-        "End with a short call to action.",
-    ],
-    publish: PublishProfile {
-        description: "A quick look at a handy gadget",
-        tags: &["gadgets", "product", "review", "shorts"],
-        youtube_category: "26",
-        made_for_kids: false,
-    },
-},
-```
-
-Run it with `STUDIO_PROFILE=product_promo cargo run`.
+Startup stops when no profile is enabled or an enabled profile is invalid. `STUDIO_PROFILE` is no longer used (a warning is printed if it is set).
 
 ---
 
@@ -185,12 +108,12 @@ Run it with `STUDIO_PROFILE=product_promo cargo run`.
 cp .env.example .env     # then set DATABASE_URL and the keys, see Configuration
 cargo check
 cargo test
-cargo run                # or: STUDIO_PROFILE=explainer cargo run
+cargo run
 ```
 
-On the first run, if no YouTube token is stored in the database, the studio starts a local callback server on `127.0.0.1:8080`, prints a Google authorization URL and tries to open it in your browser. Approve the `youtube.upload` scope. The tokens are saved in the `oauth_tokens` table and refreshed automatically afterwards. Add `http://localhost:8080/auth/callback` as an authorized redirect URI of your Google OAuth client.
+Each enabled profile publishes to its own YouTube channel, named by `profiles.youtube_account` (the `oauth_tokens.provider` of its login). On the first run, for every account without a stored login, the studio starts a local callback server on `127.0.0.1:8080` and logs the accounts in one after the other: it prints `Authorize YouTube account '<account>' for profile(s) ...` with a Google URL and tries to open it in your browser. On the Google screen, choose the channel these videos belong to. The scheduler skips a profile whose account is not logged in, so no credits are spent on a video that cannot be published. Approve the `youtube.upload` scope. The tokens are saved in the `oauth_tokens` table and refreshed automatically afterwards. Add `http://localhost:8080/auth/callback` as an authorized redirect URI of your Google OAuth client. Each account must be a DIFFERENT Google account and channel: the upload-only scope cannot list channels, so the studio cannot check it. The login page always shows the account picker, so choose the right one each time.
 
-`cargo run` starts the scheduler loop and runs until you stop it. It will create up to `productions_per_day` (3) productions per day, each one spending Gemini and Cloudflare quota and ending in a **public** YouTube upload. Do not run it casually.
+`cargo run` starts the scheduler loop and runs until you stop it. It will create up to `profiles.productions_per_day` (3 by default) productions per day for each enabled profile, each one spending Gemini and Cloudflare quota and ending in a **public** YouTube upload. Do not run it casually.
 
 ---
 
@@ -201,15 +124,13 @@ On the first run, if no YouTube token is stored in the database, the studio star
 | Variable | Used by | Meaning |
 |---|---|---|
 | `DATABASE_URL` | `main.rs` | Required. PostgreSQL connection URL, `postgres://user:password@localhost:5432/video_studio`. Percent-encode special characters in the password. Add `?sslmode=require` for a remote server: the database holds OAuth tokens. |
-| `STUDIO_PROFILE` | `main.rs`, `entities::active_profile` | Profile id for new productions. Default `kids_edu`. |
-| `STUDIO_DATA_DIR` | `entities::character::init` | Folder that holds `characters/<profile_id>/*.toml`. Default `./data`. |
 | `GEMINI_FALLBACK_MODEL` | Gemini provider | Optional. Model tried when the main model answers "high demand" / 503 UNAVAILABLE. |
 | `GEMINI_MODEL` | Gemini provider | Model for every Gemini key. Default `gemini-3.8-flash`. Change it when Google retires a model (error `NOT_FOUND ... no longer available`). |
 | `GEMINI_KEY` | Gemini provider | Script LLM key. For more keys add `GEMINI_KEY_1`, `GEMINI_KEY_2`, ...: the code reads `GEMINI_KEY` first, then the numbered keys in ascending order (gaps are fine). Repeated values load once, and empty values (`KEY_2=`) are skipped with a warning, so placeholders are harmless. |
 | `CF_WORKER_KEY` and `CF_WORKER_ACCOUNT` | Cloudflare provider | An **API Token** with the *Workers AI* permission (not the 32-character Global API Key, which Workers AI rejects as unauthorized) and that account's 32-character account id. More accounts: `CF_WORKER_KEY_n` with `CF_WORKER_ACCOUNT_n`. A key without its own account id is skipped at startup. |
 | `ELEVEN_LABS_KEY` | ElevenLabs provider | Speech fallback used by the Builder when Piper is not installed. More keys: `ELEVEN_LABS_KEY_n`. |
 | `YOUTUBE_CLIENT_ID`, `YOUTUBE_CLIENT_SECRET` | `oauth.rs` | Google OAuth client, used on the first run to authorize and later to refresh tokens. |
-| `YOUTUBE_REFRESH_TOKEN` | `oauth.rs` | Optional. If set and no login is stored, it is saved as the YouTube login, so the browser flow is skipped (handy on headless machines). Needs the client id and secret. |
+| `YOUTUBE_REFRESH_TOKEN`, `YOUTUBE_REFRESH_TOKEN_<SUFFIX>` | `oauth.rs` | Optional. If set and no login is stored for the account, it is saved as that login, so the browser flow is skipped (handy on headless machines). `youtube` reads `YOUTUBE_REFRESH_TOKEN`; `youtube_mystery` reads `YOUTUBE_REFRESH_TOKEN_MYSTERY`. Needs the client id and secret, which every account shares. |
 | `TIKTOK_ACCESS_TOKEN` | TikTok uploader | Only read if the TikTok uploader is registered (it is not). |
 
 `.env` is loaded with `dotenvy` and is gitignored.
@@ -219,7 +140,6 @@ On the first run, if no YouTube token is stored in the database, the studio star
 | Setting | Value | Used by |
 |---|---|---|
 | `video` | 1080 x 1920 at 25 fps | Renderer (every shot is scaled and center-cropped to it), subtitle layout |
-| `productions_per_day` | 3 | Scheduler |
 | `image` | `num_steps` 4, `guidance` 3.5 | Builder, passed to Cloudflare flux-1-schnell |
 | `tts` | `speed`, `stability`, `similarity_boost` | Builder, ElevenLabs mode only |
 | `voice` | `base_voice` | ElevenLabs voice for the narrator and speakers without a `voice_id`. Use a premade voice: custom voices exist only on the account that created them. |
@@ -314,11 +234,8 @@ output/
 ├── Cargo.toml
 ├── build.rs                     # rebuilds when a migration is added
 ├── .env.example
-├── migrations/
-│   └── 0001_schema.sql          # productions, jobs, providers, oauth_tokens
-├── data/characters/
-│   ├── README.md                # character file reference
-│   └── kids_edu/*.toml          # cast of the kids_edu profile
+├── migrations/                  # 0001 schema, 0002 uploads, 0003 catalog tables, 0004 catalog seed
+├── docs/catalog.md              # profiles, categories, characters: columns and SQL examples
 ├── tools/                       # gitignored: Piper binary and voice model
 ├── output/                      # gitignored: generated videos
 ├── .ai/agents/                  # coding agents that develop this repository
@@ -329,8 +246,9 @@ output/
     ├── agent.rs                 # Agent trait, AgentType, AgentPool, AgentError, job_profile
     ├── agents/                  # producer, planner, writer, builder, renderer, publisher, cleaner
     ├── entities/
-    │   ├── profile.rs           # StudioProfile, PROFILES
-    │   ├── character.rs         # Character, TOML loading and validation
+    │   ├── profile.rs           # StudioProfile, validate
+    │   ├── category.rs          # Category, choose_next
+    │   ├── character.rs         # Character
     │   └── storyboard.rs             # Brief, Storyboard, Shot, Timeline, Motion, Transition
     ├── models/                  # Job, Production, statuses, OAuthToken
     ├── db.rs                    # DbManager: queue, productions, topics, tokens
@@ -358,7 +276,7 @@ Run **one studio per database**: at startup it requeues every `processing` job, 
 ```bash
 cargo check                # fast type-check, use after every edit
 cargo clippy               # lints
-cargo test                 # unit tests (profiles, characters, storyboard, planner, renderer ASS, helpers, YouTube title)
+cargo test                 # unit tests (profiles, categories, storyboard, prompts, renderer ASS, helpers, YouTube title)
 cargo test renders -- --ignored    # real FFmpeg render on generated assets, no API calls
 TEST_DATABASE_URL=postgres://user:password@localhost:5432/video_studio_test cargo test postgres -- --ignored    # database tests
 ```
@@ -377,7 +295,6 @@ Do not use `cargo run` to test: it spends credits and uploads publicly.
 - **Images are square.** flux-1-schnell returns a square picture, which the Renderer center-crops to 9:16, so the Writer is told to keep the main subject centered.
 - **Uploads are always public** (`privacyStatus: "public"`).
 - **`acquire` can wait forever.** If every key of a provider is blocked or over its daily limit, `acquire` loops until one frees up instead of failing.
-- **Producer agent is a placeholder.**
 
 ---
 
