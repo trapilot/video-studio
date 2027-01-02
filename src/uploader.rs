@@ -36,6 +36,8 @@ pub struct DistributionReport {
 #[derive(Clone)]
 pub enum ChannelConfig {
     Youtube {
+        /// `oauth_tokens.provider` of the login to upload with.
+        account: String,
         category_id: String,
         description: String,
         tags: Vec<String>,
@@ -211,7 +213,7 @@ mod tests {
     fn configs() -> HashMap<Channel, ChannelConfig> {
         let mut map = HashMap::new();
         map.insert(Channel::Youtube, ChannelConfig::Youtube {
-            category_id: "27".into(), description: String::new(), tags: vec![], made_for_kids: true,
+            account: "youtube".into(), category_id: "27".into(), description: String::new(), tags: vec![], made_for_kids: true,
         });
         map
     }

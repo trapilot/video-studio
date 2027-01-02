@@ -9,7 +9,7 @@ use crate::models::*;
 /// True once YouTube authorization has completed (a refresh token is stored).
 /// A `youtube` row alone is not enough: it is saved before the user authorizes,
 /// so an interrupted first run must start the OAuth flow again.
-pub async fn has_auth_token(db: &Arc<DbManager>) -> bool {
+pub async fn has_auth_token(db: &Arc<DbManager>, _account: &str) -> bool {
     matches!(
         db.get_oauth_token("youtube").await,
         Ok(Some(token)) if is_authorized(&token)
@@ -19,9 +19,9 @@ pub async fn has_auth_token(db: &Arc<DbManager>) -> bool {
 /// If `YOUTUBE_REFRESH_TOKEN` is set and no authorized token is stored yet,
 /// store it so the browser login is skipped (useful on headless machines).
 /// The access token is fetched with it on the first upload.
-pub async fn seed_from_env(db: &Arc<DbManager>) -> Result<bool, String> {
+pub async fn seed_from_env(db: &Arc<DbManager>, _account: &str) -> Result<bool, String> {
     let refresh_token = std::env::var("YOUTUBE_REFRESH_TOKEN").unwrap_or_default();
-    if refresh_token.trim().is_empty() || has_auth_token(db).await {
+    if refresh_token.trim().is_empty() || has_auth_token(db, "youtube").await {
         return Ok(false);
     }
 
@@ -45,6 +45,18 @@ pub async fn seed_from_env(db: &Arc<DbManager>) -> Result<bool, String> {
     .map_err(|e| format!("Store YouTube token error: {}", e))?;
 
     Ok(true)
+}
+
+/// Environment variable that holds the refresh token of a YouTube account.
+pub fn refresh_token_var(_account: &str) -> String {
+    "YOUTUBE_REFRESH_TOKEN".to_string()
+}
+
+/// A YouTube login to complete at startup, and the profiles that publish with it.
+#[derive(Debug, Clone)]
+pub struct YoutubeLogin {
+    pub account: String,
+    pub profiles: Vec<String>,
 }
 
 /// Where Google sends the browser after the login.
@@ -93,7 +105,7 @@ fn is_authorized(token: &OAuthToken) -> bool {
     token.refresh_token.as_deref().is_some_and(|t| !t.trim().is_empty())
 }
 
-pub async fn start_oauth_server(db: &Arc<DbManager>) {
+pub async fn start_oauth_server(db: &Arc<DbManager>, _logins: Vec<YoutubeLogin>) {
     let (client_id, client_secret) = match client_credentials() {
         Ok(credentials) => credentials,
         Err(e) => {
@@ -108,12 +120,12 @@ pub async fn start_oauth_server(db: &Arc<DbManager>) {
         // Proves the callback comes from the login we started.
         let state = uuid::Uuid::new_v4().simple().to_string();
 
-        if let Err(e) = init_youtube_oauth(&dbc, &client_id, &client_secret, &state).await {
+        if let Err(e) = init_youtube_oauth(&dbc, "youtube", &client_id, &client_secret, &state).await {
             eprintln!("OAuth init failed: {}", e);
         }
 
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 8080));
-        if let Err(e) = serve_callback(dbc, state, addr).await {
+        if let Err(e) = serve_callback(dbc, "youtube".to_string(), state, addr).await {
             eprintln!("🔴 YouTube: {}", e);
         }
     });
@@ -122,6 +134,7 @@ pub async fn start_oauth_server(db: &Arc<DbManager>) {
 /// Listen for Google's redirect on `addr` until the login succeeds.
 async fn serve_callback(
     db: Arc<DbManager>,
+    account: String,
     state: String,
     addr: std::net::SocketAddr,
 ) -> Result<(), String> {
@@ -130,6 +143,7 @@ async fn serve_callback(
     let callback = warp::path!("auth" / "callback")
         .and(warp::query::<HashMap<String, String>>())
         .and(warp::any().map(move || db.clone()))
+        .and(warp::any().map(move || account.clone()))
         .and(warp::any().map(move || state.clone()))
         .and({
             let done = done.clone();
@@ -151,6 +165,7 @@ async fn serve_callback(
 async fn handle_callback(
     params: HashMap<String, String>,
     db: Arc<DbManager>,
+    account: String,
     expected_state: String,
     done: Arc<tokio::sync::Notify>,
 ) -> Result<impl warp::Reply, warp::Rejection> {
@@ -164,7 +179,7 @@ async fn handle_callback(
         return Ok("Authorization was not granted. Restart the studio to try again.");
     };
 
-    let result = match pending_login(&db, code).await {
+    let result = match pending_login(&db, &account, code).await {
         Ok(token) => exchange_youtube_auth_code(&db, token).await,
         Err(e) => Err(e),
     };
@@ -186,7 +201,7 @@ async fn handle_callback(
 /// The row saved when the login started, with the code Google sent back.
 /// Reads the row directly: `get_youtube_token` rejects it because it has no
 /// refresh token yet.
-async fn pending_login(db: &Arc<DbManager>, code: &str) -> Result<OAuthToken, String> {
+async fn pending_login(db: &Arc<DbManager>, _account: &str, code: &str) -> Result<OAuthToken, String> {
     let mut token = db
         .get_oauth_token("youtube")
         .await
@@ -199,6 +214,7 @@ async fn pending_login(db: &Arc<DbManager>, code: &str) -> Result<OAuthToken, St
 
 async fn init_youtube_oauth(
     db: &Arc<DbManager>,
+    _account: &str,
     client_id: &str,
     client_secret: &str,
     state: &str,
@@ -324,7 +340,8 @@ async fn exchange_youtube_auth_code(
 }
 
 pub async fn get_youtube_token(
-    db: &Arc<DbManager>
+    db: &Arc<DbManager>,
+    _account: &str,
 ) -> Result<OAuthToken, String> {
     let token = db
         .get_oauth_token("youtube")
@@ -460,24 +477,66 @@ mod tests {
             updated_at: 0,
         };
 
-        assert!(!has_auth_token(&db).await, "no row");
+        assert!(!has_auth_token(&db, "youtube").await, "no row");
 
         // What the first run saves before the browser login completes.
         db.save_oauth_token(&token(None)).await.unwrap();
-        assert!(!has_auth_token(&db).await, "row without refresh token");
-        assert!(get_youtube_token(&db).await.unwrap_err().contains("not authorized"));
+        assert!(!has_auth_token(&db, "youtube").await, "row without refresh token");
+        assert!(get_youtube_token(&db, "youtube").await.unwrap_err().contains("not authorized"));
 
         // The browser callback can still load that row to exchange the code.
-        let pending = pending_login(&db, "code").await.unwrap();
+        let pending = pending_login(&db, "youtube", "code").await.unwrap();
         assert_eq!(pending.auth_code.as_deref(), Some("code"));
         assert_eq!(pending.client_id, "id");
 
         db.save_oauth_token(&token(Some("refresh"))).await.unwrap();
-        assert!(has_auth_token(&db).await);
+        assert!(has_auth_token(&db, "youtube").await);
 
         // An env refresh token never overwrites a completed login.
         std::env::set_var("YOUTUBE_REFRESH_TOKEN", "from-env");
-        assert!(!seed_from_env(&db).await.unwrap());
+        assert!(!seed_from_env(&db, "youtube").await.unwrap());
+        std::env::remove_var("YOUTUBE_REFRESH_TOKEN");
+
+        test.drop_schema().await;
+    }
+
+    #[test]
+    fn refresh_token_var_per_account() {
+        assert_eq!(refresh_token_var("youtube"), "YOUTUBE_REFRESH_TOKEN");
+        assert_eq!(refresh_token_var("youtube_mystery"), "YOUTUBE_REFRESH_TOKEN_MYSTERY");
+        assert_eq!(refresh_token_var("youtube_kids_2"), "YOUTUBE_REFRESH_TOKEN_KIDS_2");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_youtube_accounts_are_separate() {
+        let test = TestDb::new().await;
+        let db = Arc::new(test.db.clone());
+
+        db.save_oauth_token(&OAuthToken {
+            provider: "youtube_mystery".into(),
+            client_id: "id".into(),
+            client_secret: "secret".into(),
+            access_token: None,
+            refresh_token: Some("refresh".into()),
+            auth_code: None,
+            expires_at: None,
+            updated_at: 0,
+        }).await.unwrap();
+        assert!(has_auth_token(&db, "youtube_mystery").await);
+        assert!(!has_auth_token(&db, "youtube").await, "one login never authorizes another account");
+        assert!(get_youtube_token(&db, "youtube").await.is_err());
+
+        // Each account reads its own refresh token variable.
+        std::env::set_var("YOUTUBE_CLIENT_ID", "id");
+        std::env::set_var("YOUTUBE_CLIENT_SECRET", "secret");
+        std::env::set_var("YOUTUBE_REFRESH_TOKEN_KIDS", "kids-token");
+        std::env::set_var("YOUTUBE_REFRESH_TOKEN", "base-token-of-another-account");
+        assert!(seed_from_env(&db, "youtube_kids").await.unwrap());
+        let stored = db.get_oauth_token("youtube_kids").await.unwrap().unwrap();
+        assert_eq!(stored.refresh_token.as_deref(), Some("kids-token"));
+        assert!(db.get_oauth_token("youtube").await.unwrap().is_none());
+        std::env::remove_var("YOUTUBE_REFRESH_TOKEN_KIDS");
         std::env::remove_var("YOUTUBE_REFRESH_TOKEN");
 
         test.drop_schema().await;
@@ -527,7 +586,7 @@ mod tests {
             .unwrap();
         let db = Arc::new(DbManager { pool });
 
-        let error = serve_callback(db, "s1".to_string(), addr).await.unwrap_err();
+        let error = serve_callback(db, "youtube".to_string(), "s1".to_string(), addr).await.unwrap_err();
         assert!(error.contains("cannot listen"), "{error}");
     }
 }

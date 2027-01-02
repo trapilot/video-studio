@@ -23,15 +23,8 @@ impl Agent for PublisherAgent {
             serde_json::from_str(&job.payload)
             .map_err(|e| AgentError::Decode(e.to_string()))?;
 
-        let (description, tags) = publish_metadata(&profile, &final_cut);
-
         let mut configs = HashMap::new();
-        configs.insert(uploader::Channel::Youtube, uploader::ChannelConfig::Youtube {
-            category_id: profile.publish.youtube_category.clone(),
-            tags,
-            description,
-            made_for_kids: profile.publish.made_for_kids,
-        });
+        configs.insert(uploader::Channel::Youtube, youtube_config(&profile, &final_cut));
         configs.insert(uploader::Channel::Tiktok, uploader::ChannelConfig::Tiktok {
             privacy_level: "PUBLIC_TO_EVERYONE".into(),
             disable_comment: true,
@@ -89,6 +82,19 @@ impl Agent for PublisherAgent {
         Ok(())
     }
 }
+/// The YouTube upload settings of a video: the profile's account, category and
+/// kids flag, with the merged description and tags.
+pub fn youtube_config(profile: &StudioProfile, cut: &FinalCut) -> uploader::ChannelConfig {
+    let (description, tags) = publish_metadata(profile, cut);
+    uploader::ChannelConfig::Youtube {
+        account: "youtube".to_string(),
+        category_id: profile.publish.youtube_category.clone(),
+        description,
+        tags,
+        made_for_kids: profile.publish.made_for_kids,
+    }
+}
+
 /// YouTube limits: description 5000 bytes, tags 500 characters in total.
 const MAX_DESCRIPTION_CHARS: usize = 4900;
 const MAX_TAG_CHARS: usize = 450;
@@ -125,7 +131,7 @@ pub fn publish_metadata(profile: &StudioProfile, cut: &FinalCut) -> (String, Vec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entities::profile::fixtures::kids_profile;
+    use crate::entities::profile::fixtures::{kids_profile, whodunit_profile};
 
     fn cut(description: &str, hashtags: &[&str]) -> FinalCut {
         FinalCut {
@@ -160,5 +166,20 @@ mod tests {
 
         let (description, _) = publish_metadata(&kids, &cut(&"é".repeat(6000), &[]));
         assert_eq!(description.chars().count(), 4900);
+    }
+
+    #[test]
+    fn youtube_config_uses_profile_account_and_metadata() {
+        let profile = whodunit_profile();
+        let cut = cut("The culprit wore a red scarf.", &["Mystery", "clue"]);
+        let uploader::ChannelConfig::Youtube { account, category_id, description, tags, made_for_kids } = youtube_config(&profile, &cut) else {
+            panic!("not a YouTube config");
+        };
+        let (expected_description, expected_tags) = publish_metadata(&profile, &cut);
+        assert_eq!(account, "youtube_mystery");
+        assert!(!made_for_kids);
+        assert_eq!(category_id, "24");
+        assert_eq!(description, expected_description);
+        assert_eq!(tags, expected_tags);
     }
 }

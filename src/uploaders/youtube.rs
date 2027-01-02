@@ -27,7 +27,7 @@ impl Uploader for YoutubeUploader {
     ) -> Result<Option<String>, UploadError> {
         println!("Uploading Youtube");
 
-        let oauth_token = oauth::get_youtube_token(&db)
+        let oauth_token = oauth::get_youtube_token(&db, "youtube")
             .await
             .map_err(|e| UploadError::Rejected(e.to_string()))?;
 
@@ -55,6 +55,7 @@ impl YoutubeUploader {
     ) -> Result<Option<String>, UploadError> {
         let metadata = match config {
             ChannelConfig::Youtube {
+                account: _,
                 category_id,
                 description,
                 tags,

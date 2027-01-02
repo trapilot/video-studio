@@ -111,14 +111,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    match oauth::seed_from_env(&state.services.db).await {
+    match oauth::seed_from_env(&state.services.db, "youtube").await {
         Ok(true) => println!("🔑 YouTube: using YOUTUBE_REFRESH_TOKEN from the environment"),
         Ok(false) => {}
         Err(e) => eprintln!("🔴 YouTube: {}", e),
     }
 
-    if !oauth::has_auth_token(&state.services.db).await {
-        oauth::start_oauth_server(&state.services.db).await;
+    if !oauth::has_auth_token(&state.services.db, "youtube").await {
+        oauth::start_oauth_server(&state.services.db, vec![]).await;
     }
 
     let recovered = state.services.db.recover_interrupted_jobs().await?;
