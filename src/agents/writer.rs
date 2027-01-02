@@ -218,7 +218,7 @@ impl Agent for WriterAgent {
             )
         };
 
-        let resp = super::llm::generate_json(state, &system, &prompt)
+        let resp = super::llm::generate_json(state, &system, &prompt, Some(0.7))
             .await
             .map_err(AgentError::Execute)?;
 

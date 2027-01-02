@@ -148,10 +148,8 @@ pub struct Brief {
     pub spotlight_characters: Vec<String>,
     pub supporting_characters: Vec<String>,
     /// One-sentence hook.
-    #[serde(skip)]
     pub angle: String,
     /// 2-4 points the video must make, in order.
-    #[serde(skip)]
     pub key_points: Vec<String>,
 }
 
