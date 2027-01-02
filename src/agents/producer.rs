@@ -4,15 +4,42 @@ use async_trait::async_trait;
 use crate::AppState;
 use crate::agent::*;
 use crate::db::DbManager;
+use crate::entities::*;
 use crate::models::*;
 
 
+/// First stage of a production: chooses its category (least recently used, so
+/// categories rotate) and hands over to the Planner.
 pub struct ProducerAgent;
 
 #[async_trait]
 impl Agent for ProducerAgent {
-    async fn run(&self, _state: &Arc<AppState>, _job: &Job) -> Result<(), AgentError> {
-        println!("🎬 [Producer] nothing to do");
+    async fn run(&self, state: &Arc<AppState>, job: &Job) -> Result<(), AgentError> {
+        let profile = job_profile(state, job).await?;
+        let db = &state.services.db;
+
+        let category_id = resolve_category(db, &job.production_id, &profile.id)
+            .await
+            .map_err(AgentError::Execute)?;
+
+        match &category_id {
+            Some(id) => {
+                let name = db.load_category(id).await
+                    .map_err(|e| AgentError::Execute(e.to_string()))?
+                    .map(|c| c.name)
+                    .unwrap_or_else(|| id.clone());
+                println!("🎬 [Producer] Category: {}", name);
+            }
+            None => println!("🎬 [Producer] No category, using the profile's topic brief"),
+        }
+
+        let payload = serde_json::to_string(&ProductionOrder { category_id })
+            .map_err(|e| AgentError::Encode(e.to_string()))?;
+
+        db.handoff_job(job, AgentType::Planner, payload)
+            .await
+            .map_err(AgentError::Handoff)?;
+
         Ok(())
     }
 }
@@ -21,11 +48,26 @@ impl Agent for ProducerAgent {
 /// else the least recently used enabled category of the profile, stored now.
 /// `None` when the profile has no enabled category.
 pub async fn resolve_category(
-    _db: &DbManager,
-    _production_id: &str,
-    _profile_id: &str,
+    db: &DbManager,
+    production_id: &str,
+    profile_id: &str,
 ) -> Result<Option<String>, String> {
-    Ok(None)
+    let err = |e: sqlx::Error| e.to_string();
+
+    if let Some(id) = db.get_production_category(production_id).await.map_err(err)? {
+        return Ok(Some(id));
+    }
+
+    let categories = db.list_enabled_categories(profile_id).await.map_err(err)?;
+    let last_used = db.category_last_used(profile_id).await.map_err(err)?;
+    let Some(chosen) = choose_next(&categories, &last_used) else {
+        return Ok(None);
+    };
+
+    match db.assign_production_category(production_id, &chosen.id).await.map_err(err)? {
+        Some(stored) => Ok(Some(stored)),
+        None => Err(format!("Production {} not found", production_id)),
+    }
 }
 
 #[cfg(test)]

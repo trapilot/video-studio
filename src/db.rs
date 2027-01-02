@@ -810,17 +810,35 @@ impl DbManager {
 
     /// Enabled profiles with their daily quota and YouTube account, by id.
     pub async fn list_enabled_profiles(&self) -> Result<Vec<ProfileQuota>, sqlx::Error> {
-        Ok(vec![])
+        sqlx::query_as::<_, ProfileQuota>(
+            r#"
+            SELECT id, productions_per_day::BIGINT AS productions_per_day, youtube_account
+            FROM profiles
+            WHERE enabled
+            ORDER BY id
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
     }
 
     /// Productions created today (local day), per profile, any status.
     pub async fn count_productions_today_by_profile(&self) -> Result<HashMap<String, i64>, sqlx::Error> {
-        Ok(HashMap::new())
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT profile, COUNT(*) FROM productions WHERE created_at >= $1 GROUP BY profile",
+        )
+        .bind(self.start_of_today_ts())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().collect())
     }
 
     /// Creation time of the latest production of each profile, any status.
     pub async fn last_production_at_by_profile(&self) -> Result<HashMap<String, i64>, sqlx::Error> {
-        Ok(HashMap::new())
+        let rows: Vec<(String, i64)> = sqlx::query_as("SELECT profile, MAX(created_at) FROM productions GROUP BY profile")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.into_iter().collect())
     }
 
     pub async fn agent_is_busy(

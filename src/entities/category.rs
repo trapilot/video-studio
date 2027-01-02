@@ -18,8 +18,14 @@ pub struct Category {
 /// Next category for a new production: an enabled category never used before
 /// (lowest `sort_order`, then `id`), else the one whose last use is oldest
 /// (ties: lowest `sort_order`, then `id`). `None` when no category is enabled.
-pub fn choose_next<'a>(categories: &'a [Category], _last_used: &HashMap<String, i64>) -> Option<&'a Category> {
-    categories.iter().find(|c| c.enabled)
+pub fn choose_next<'a>(categories: &'a [Category], last_used: &HashMap<String, i64>) -> Option<&'a Category> {
+    categories
+        .iter()
+        .filter(|c| c.enabled)
+        .min_by_key(|c| {
+            // `None` (never used) sorts before any timestamp.
+            (last_used.get(&c.id).copied(), c.sort_order, c.id.clone())
+        })
 }
 
 #[cfg(test)]

@@ -9,7 +9,6 @@ pub struct Config {
     pub tts: TtsConfig,
     pub image: ImageConfig,
     pub cleanup: CleanupConfig,
-    pub productions_per_day: i64,
     // pub production_gap_minutes: i64,
 }
 
@@ -59,7 +58,6 @@ pub fn build_config() -> Config {
             fps: 25,
             burn_subtitles: true,
         },
-        productions_per_day: 3,
         // production_gap_minutes: 15,
         voice: VoiceConfig {
             base_voice: "pNInz6obpgDQGcFmaJgB".to_string(),

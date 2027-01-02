@@ -20,8 +20,6 @@ use std::sync::Arc;
 pub struct AppState {
     pub services: Arc<Services>,
     pub config: Arc<config::Config>,
-    /// Profile id for new productions (temporary: replaced by the enabled profiles of the catalog).
-    pub profile_id: String,
 }
 
 pub struct Services {
@@ -71,7 +69,6 @@ impl AppState {
         Ok(Self {
             services,
             config: Arc::new(config::build_config()),
-            profile_id: std::env::var("STUDIO_PROFILE").unwrap_or_else(|_| "kids_life_skills".to_string()),
         })
     }
 }
@@ -79,8 +76,40 @@ impl AppState {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {   
     dotenvy::dotenv().ok(); 
+    if std::env::var("STUDIO_PROFILE").is_ok_and(|v| !v.trim().is_empty()) {
+        println!("⚠️  STUDIO_PROFILE is no longer used: enable profiles in the profiles table (docs/catalog.md)");
+    }
+
     let state = Arc::new(AppState::build().await?);
-    println!("🚀 Video Studio v{} | profile: {}", env!("CARGO_PKG_VERSION"), state.profile_id);
+
+    // Every enabled profile produces videos: each must load and be valid, or
+    // startup stops instead of failing later, job by job.
+    let db = &state.services.db;
+    let enabled = db.list_enabled_profiles().await?;
+    if enabled.is_empty() {
+        return Err("No enabled profile: set enabled = TRUE on a row of the profiles table (see docs/catalog.md)".into());
+    }
+
+    println!("🚀 Video Studio v{}", env!("CARGO_PKG_VERSION"));
+    for quota in &enabled {
+        let profile = db
+            .load_profile(&quota.id)
+            .await?
+            .ok_or_else(|| format!("Profile '{}' disappeared while starting", quota.id))?;
+        profile.validate()?;
+
+        let categories = db.list_enabled_categories(&profile.id).await?.len();
+        let cast = profile.enabled_cast().map(|c| c.name.as_str()).collect::<Vec<_>>();
+        println!(
+            "   🎬 {} ({}) | {}/day | YouTube: {} | categories: {} | cast: {}",
+            profile.id,
+            profile.name,
+            profile.productions_per_day,
+            profile.publish.youtube_account,
+            categories,
+            if cast.is_empty() { "narrator only".to_string() } else { cast.join(", ") },
+        );
+    }
 
     match oauth::seed_from_env(&state.services.db).await {
         Ok(true) => println!("🔑 YouTube: using YOUTUBE_REFRESH_TOKEN from the environment"),

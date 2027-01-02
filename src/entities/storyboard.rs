@@ -149,6 +149,14 @@ pub struct Brief {
     pub supporting_characters: Vec<String>,
 }
 
+/// Payload the Producer hands to the Planner. Informational: the Planner reads
+/// the category from the database, never from this payload.
+#[derive(Debug, Serialize, Deserialize, Default, Clone)]
+pub struct ProductionOrder {
+    #[serde(default)]
+    pub category_id: Option<String>,
+}
+
 impl Brief {
     /// Parse the Planner's answer; tolerates a Markdown fence and missing list fields.
     pub fn from_llm_json(text: &str) -> Result<Brief, String> {

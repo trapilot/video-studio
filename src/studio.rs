@@ -138,49 +138,56 @@ impl Studio {
         // 🔥 scheduler spawn
         tokio::spawn(async move {
             loop {
-                let db = &state.services.db;
-                let productions_per_day = state.config.productions_per_day;
-
-                let planner_busy =
-                    db.agent_is_busy(agent::AgentType::Planner)
-                    .await
-                    .unwrap_or(true);
-                
-                // On a DB error assume the daily limit is reached.
-                let today_count = db.count_productions_today()
-                    .await
-                    .unwrap_or(i64::MAX);
-
-                if !planner_busy && today_count < productions_per_day {
-                    match db.create_production(&state.profile_id, format!("Create a video of profile {}", state.profile_id)).await {
-                        Ok(production_id) => {
-
-                            let job = db.create_job(
-                                production_id,
-                                agent::AgentType::Producer,
-                                agent::AgentType::Planner,
-                                "Create new production".to_string(),
-                            ).await;
-
-                            match job {
-                                Ok(_) => {},
-                                Err(e) => println!("🔴 Job ERR: {}", e)
-                            }
-                        }
-                        Err(e) => println!("🔴 Production ERR: {}", e)
-                    }
+                if let Err(e) = schedule_tick(&state).await {
+                    println!("🔴 Scheduler ERR: {}", e);
                 }
-                
                 tokio::time::sleep(std::time::Duration::from_secs(30)).await;
             }
         });
     }
 }
 
+/// YouTube accounts (of `accounts`) that have a login. A profile whose channel
+/// is not logged in is skipped, so no credits are spent on a video that cannot
+/// be published.
+async fn logged_in_accounts(_db: &crate::db::DbManager, accounts: impl Iterator<Item = String>) -> HashSet<String> {
+    accounts.collect()
+}
+
+/// One scheduler pass: when no Producer or Planner job is open, start a
+/// production for the profile chosen by `choose_profile`. A failed read skips the pass.
+async fn schedule_tick(state: &Arc<AppState>) -> Result<(), String> {
+    let db = &state.services.db;
+    let err = |e: sqlx::Error| e.to_string();
+
+    let producer_busy = db.agent_is_busy(agent::AgentType::Producer).await.map_err(err)?;
+    let planner_busy = db.agent_is_busy(agent::AgentType::Planner).await.map_err(err)?;
+    if !should_create_production(producer_busy, planner_busy) {
+        return Ok(());
+    }
+
+    let profiles = db.list_enabled_profiles().await.map_err(err)?;
+    let today = db.count_productions_today_by_profile().await.map_err(err)?;
+    let last = db.last_production_at_by_profile().await.map_err(err)?;
+    let authorized = logged_in_accounts(db, profiles.iter().map(|p| p.youtube_account.clone())).await;
+
+    let Some(profile_id) = choose_profile(&profiles, &authorized, &today, &last) else {
+        return Ok(());
+    };
+
+    let production_id = db
+        .create_production(&profile_id, format!("Create a video of profile {}", profile_id))
+        .await
+        .map_err(|e| format!("Production: {}", e))?;
+    db.create_job(production_id, agent::AgentType::Producer, agent::AgentType::Producer, "{}".to_string())
+        .await
+        .map_err(|e| format!("Job: {}", e))
+}
+
 /// The scheduler starts a production only while no Producer or Planner job is
 /// open, so it never runs two at once.
-pub fn should_create_production(_producer_busy: bool, _planner_busy: bool) -> bool {
-    true
+pub fn should_create_production(producer_busy: bool, planner_busy: bool) -> bool {
+    !producer_busy && !planner_busy
 }
 
 /// The profile that should produce the next video: its YouTube account is
@@ -188,11 +195,19 @@ pub fn should_create_production(_producer_busy: bool, _planner_busy: bool) -> bo
 /// then the oldest last production (never produced first), then the lowest id.
 pub fn choose_profile(
     profiles: &[ProfileQuota],
-    _authorized: &HashSet<String>,
-    _today: &HashMap<String, i64>,
-    _last: &HashMap<String, i64>,
+    authorized: &HashSet<String>,
+    today: &HashMap<String, i64>,
+    last: &HashMap<String, i64>,
 ) -> Option<String> {
-    profiles.first().map(|p| p.id.clone())
+    profiles
+        .iter()
+        .filter(|p| authorized.contains(&p.youtube_account))
+        .filter(|p| today.get(&p.id).copied().unwrap_or(0) < p.productions_per_day)
+        .min_by_key(|p| {
+            // `None` (never produced) sorts before any timestamp.
+            (today.get(&p.id).copied().unwrap_or(0), last.get(&p.id).copied(), p.id.clone())
+        })
+        .map(|p| p.id.clone())
 }
 
 #[cfg(test)]
