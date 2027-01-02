@@ -2,6 +2,238 @@
 
 Issue: VS-2. Risk tier: **T2** (schema redesign, the Producer becomes a real pipeline stage). One pull request, organized in the commits of "Commit plan".
 
+## Revision 2: the user's video types, one YouTube channel per type
+
+After the first G8 review (PR #2 at `d25dc64`), the user gave the video types they want, with their status, and chose **one YouTube channel per type**. This revision **overrides** every section below where they conflict. Sections it does not mention stay as written. PR #2 is not merged, so `0003_catalog.sql` and `0004_seed_catalog.sql` are edited in place: no new migration file.
+
+### R1. Catalog content — `0004_seed_catalog.sql`
+
+- Keep `kids_edu` and `explainer` with their current seed (profile, categories and, for `kids_edu`, characters), but set `enabled = FALSE`. Old productions still load them.
+- Add the four profiles below. Columns that are not listed take these values: `language = 'English'`; `duration_min/max = 45/75`; `shot_min/max = 8/15` (`whodunit` uses 8/14).
+- `KIDS_RULES` means the eight `content_rules` of the seeded `kids_edu` (the five original ones, then the three added in §2), in that order.
+- `KIDS_STYLE` means the `visual_style` of `kids_edu`.
+- Copy characters with `INSERT INTO characters (profile_id, sort_order, enabled, spotlight, name, nickname, ...every other column...) SELECT '<new profile>', sort_order, enabled, spotlight, name, nickname, ... FROM characters WHERE profile_id = 'kids_edu' ON CONFLICT (profile_id, name) DO NOTHING`.
+
+**Profile `kids_life_skills`** (enabled):
+
+| Column | Value |
+|---|---|
+| name | `Bin's Life Skills` |
+| format | `a short animated story that teaches young children one everyday life skill, told through a recurring family cast` |
+| audience | `children aged 4-8 and their parents` |
+| tone | `warm, playful, gentle, encouraging` |
+| topic_brief | `one everyday life skill a young child can learn and try today` |
+| visual_style | KIDS_STYLE |
+| content_rules | KIDS_RULES, then `Show the skill as small, concrete steps the child can copy.`, `End with the child proudly doing the skill.` |
+| publish_description | `Short animated stories that teach kids everyday life skills with Bin and his family.` |
+| publish_tags | `kids`, `life skills`, `cartoon`, `education`, `children`, `parenting` |
+| youtube_category / made_for_kids | `27` / TRUE |
+| productions_per_day / youtube_account | 3 / `youtube` |
+| characters | copy of the `kids_edu` cast |
+
+`structure` of every `kids_life_skills` category:
+`Shot 1: the main character meets a small everyday problem. Middle shots: the characters try, make a small mistake or ask an adult, one small step per shot. Payoff: the skill, shown as simple steps the child can copy. Last shot: the main character does the skill proudly and says the lesson in their own words.`
+
+| sort | id | name | description | example_topics |
+|---|---|---|---|---|
+| 1 | `life_healthy_habits` | Healthy habits | One everyday healthy habit (washing hands, brushing teeth, sleeping on time, eating vegetables, drinking water, moving) and why it helps the body. | `Why we wash our hands before eating`, `Brushing teeth for two minutes`, `Why we go to bed on time` |
+| 2 | `life_feelings_kindness` | Feelings and kindness | Naming a feeling and handling it well (anger, fear, sadness, jealousy), sharing, waiting your turn and saying sorry. | `What to do when you feel angry`, `How to say sorry`, `Sharing toys with a friend` |
+| 3 | `life_staying_safe` | Staying safe | One safety rule for young children (crossing the street, hot things, water, sharp things, getting lost), taught calmly and without fear. | `How to cross the street safely`, `Why we don't touch a hot stove`, `What to do if you get lost` |
+| 4 | `life_self_care` | Self-care and independence | Doing something by yourself: getting dressed, putting on shoes, packing a school bag, tidying toys. | `Putting on shoes by yourself`, `Packing your school bag`, `Tidying up your toys` |
+| 5 | `life_manners_friendship` | Manners and friendship | Polite words and good behavior with others: please and thank you, greeting people, listening, table manners, making a new friend. | `Saying please and thank you`, `How to make a new friend`, `Good manners at the table` |
+| 6 | `life_chores_responsibility` | Chores and responsibility | Small jobs at home and keeping promises: helping with chores, caring for a pet or plant, saving money, taking care of your things. | `Helping set the table`, `Taking care of a plant`, `Saving coins in a piggy bank` |
+
+**Profile `kids_english`** (disabled):
+
+| Column | Value |
+|---|---|
+| name | `Bin Learns English` |
+| format | `a short animated story that teaches young children a few everyday English words or one simple English phrase, told through a recurring family cast` |
+| audience | `Vietnamese children aged 4-8 who are starting to learn English, and their parents` |
+| tone | `warm, playful, slow and clear, with lots of repetition` |
+| topic_brief | `a small set of everyday English words or one simple phrase a young learner can use today` |
+| visual_style | KIDS_STYLE |
+| content_rules | KIDS_RULES, then `Teach 3 to 5 new English words or one short phrase per video.`, `Say each new word at least twice, in a short, simple sentence.`, `Show each new word as an object or action in the image, never as written text.` |
+| publish_description | `Short animated stories that help kids learn everyday English words with Bin and his family.` |
+| publish_tags | `learn english`, `english for kids`, `kids`, `cartoon`, `vocabulary` |
+| youtube_category / made_for_kids | `27` / TRUE |
+| productions_per_day / youtube_account | 3 / `youtube_english` |
+| characters | copy of the `kids_edu` cast |
+
+`structure` of every `kids_english` category:
+`Shot 1: the main character meets a situation that needs the new words. Middle shots: a family member says each new word while showing it, and the child repeats it. Payoff: the child uses the new words in one sentence. Last shot: a quick recap of every new word.`
+
+| sort | id | name | description | example_topics |
+|---|---|---|---|---|
+| 1 | `english_home` | Words at home | Names of everyday things at home: rooms, furniture, kitchen items, toys. | `Things in the kitchen`, `My bedroom`, `Bath time words` |
+| 2 | `english_animals_colors` | Animals and colors | Names of common animals and colors. | `Farm animals`, `Colors of fruit`, `Animals at the zoo` |
+| 3 | `english_greetings` | Greetings and polite phrases | Hello, goodbye, please, thank you, sorry, excuse me, and when to use them. | `Saying hello and goodbye`, `Please and thank you`, `Excuse me and sorry` |
+| 4 | `english_numbers_shapes` | Numbers and shapes | Counting from one to ten and simple shapes. | `Counting to ten`, `Circles, squares and triangles`, `How many apples?` |
+| 5 | `english_food` | Food | Names of fruit, vegetables and everyday meals. | `Fruit I like`, `Breakfast words`, `At the market` |
+| 6 | `english_feelings` | Feelings | Words for feelings: happy, sad, angry, scared, tired, excited. | `Happy and sad`, `I am tired`, `I feel excited` |
+
+**Profile `whodunit`** (enabled, no cast):
+
+| Column | Value |
+|---|---|
+| name | `Spot the Suspect` |
+| format | `a short mystery video that shows one small case and three or four suspects, gives the viewer a few visual clues, and challenges them to find the most suspicious person` |
+| audience | `teenagers and adults who enjoy puzzles and detective stories` |
+| tone | `suspenseful, clever, playful, fair to the viewer` |
+| topic_brief | `a small everyday mystery with three or four suspects and one fair, visible clue that points to the culprit` |
+| visual_style | `cinematic realistic digital illustration, moody lighting, high detail, clear faces and objects` |
+| shot_min / shot_max | 8 / 14 |
+| content_rules | `The narrator is a detective who speaks to the viewer and quotes what each suspect says.`, `Cases are small and harmless: a missing item, a broken object, a spoiled surprise, a prank. No murder, blood, weapons or injuries.`, `Introduce three or four suspects, each in their own shot, with a name, what they were doing and one visible detail.`, `Every clue needed to solve the case is shown in a visual_prompt or said in a dialogue before the question.`, `Exactly one suspect is the culprit, and one clear clue proves it.`, `Add one red herring that points to an innocent suspect.`, `The second-to-last shot asks the viewer who is the most suspicious and tells them to pause and guess.`, `The last shot reveals the culprit and the clue that proves it.`, `No real people, brands or real crimes.` |
+| publish_description | `A short mystery: watch the clues and find the suspect before the reveal.` |
+| publish_tags | `mystery`, `detective`, `puzzle`, `whodunit`, `riddle`, `brain teaser` |
+| youtube_category / made_for_kids | `24` / FALSE |
+| productions_per_day / youtube_account | 3 / `youtube_mystery` |
+
+`structure` of every `whodunit` category:
+`Shot 1: the hook, the case in one sentence (what went missing or wrong, where and when). Next shots: one suspect per shot, with what they claim and one visible detail. Then one or two shots that show the clues at the scene. Second-to-last shot: the detective asks the viewer who is the most suspicious and tells them to pause and guess. Last shot: the reveal, naming the culprit and the clue that proves it.`
+
+| sort | id | name | description | example_topics |
+|---|---|---|---|---|
+| 1 | `whodunit_home` | Mystery at home | Something goes missing or gets broken in a family home; the suspects are family members, guests or neighbors. | `Who ate the birthday cake?`, `Who broke grandma's vase?`, `Who took the TV remote?` |
+| 2 | `whodunit_office` | Office mystery | A small mystery at work: a missing lunch, a taken stapler, a deleted file, a spoiled presentation. | `Who took the lunch from the office fridge?`, `Who deleted the sales report?`, `Who took the last coffee pod?` |
+| 3 | `whodunit_party` | Party mystery | Something goes wrong at a party or celebration: a missing gift, a ruined cake, a spoiled surprise. | `Who opened the present early?`, `Who knocked over the wedding cake?`, `Who spoiled the surprise party?` |
+| 4 | `whodunit_neighborhood` | Neighborhood mystery | A small case on the street or in the building: a missing package, a dented car, a trampled garden. | `Who took the package from the doorstep?`, `Who dented the new car?`, `Who trampled the flower garden?` |
+| 5 | `whodunit_travel` | Hotel and travel mystery | A small case in a hotel, on a train or plane, or on a trip: a lost passport, a swapped suitcase, a missing room key. | `Who swapped the suitcase?`, `Who took the passport from room 12?`, `Who ate the last sandwich on the train?` |
+| 6 | `whodunit_school` | School mystery | A harmless case at school: a hidden trophy, a ruined science project, a message on the whiteboard. | `Who hid the class trophy?`, `Who ruined the science project?`, `Who wrote on the whiteboard?` |
+
+**Profile `cultivation_saga`** (disabled, no cast):
+
+| Column | Value |
+|---|---|
+| name | `Cultivation Saga` |
+| format | `a long-form xianxia fantasy film about a young cultivator's rise, in the style of today's popular cultivation novels` |
+| audience | `teenagers and adults who enjoy xianxia and fantasy stories` |
+| tone | `epic, dramatic, mysterious, with moments of humor` |
+| topic_brief | `one original episode of a young cultivator's journey: a trial, a discovery or a breakthrough` |
+| visual_style | `xianxia fantasy digital painting, misty mountains, flowing robes, glowing spiritual energy, cinematic lighting` |
+| duration_min / duration_max | 480 / 600 |
+| shot_min / shot_max | 40 / 60 |
+| content_rules | `Write an original story; never copy or adapt the plot, characters or names of an existing novel.`, `Each episode has one clear goal, one conflict and a cliffhanger ending.`, `Fights are shown as light and energy, never blood or gore.`, `Keep cultivation realms and terms consistent within the episode.` |
+| publish_description | `An original xianxia cultivation story.` |
+| publish_tags | `xianxia`, `cultivation`, `fantasy`, `wuxia`, `story` |
+| youtube_category / made_for_kids | `24` / FALSE |
+| productions_per_day / youtube_account | 1 / `youtube_cultivation` |
+
+`structure` of every `cultivation_saga` category:
+`Shot 1: a hook, the danger or mystery of the episode. Then the goal, the obstacles, a turning point and the climax, several shots each. Last shot: a cliffhanger that leads to the next episode.`
+
+| sort | id | name | description | example_topics |
+|---|---|---|---|---|
+| 1 | `cultivation_sect_trials` | Sect trials | A young disciple faces an entrance test, a tournament or a task from the sect elders. | `The outer disciple's first trial`, `A duel on the stone arena`, `The elder's impossible task` |
+| 2 | `cultivation_secret_realms` | Secret realms | A journey into a hidden realm, an ancient ruin or a spirit forest full of treasure and danger. | `The sealed cave behind the waterfall`, `The ruins of a fallen immortal`, `The spirit beast forest` |
+| 3 | `cultivation_breakthrough` | Breakthrough and tribulation | A cultivator pushes to the next realm and survives a heavenly tribulation or an inner demon. | `Lightning tribulation on the mountain peak`, `Facing the inner demon`, `Forging the golden core` |
+
+The pipeline still makes vertical 9:16 videos of at most 600 s. `cultivation_saga` is stored disabled for later work: true long-form 16:9 episodes with continuity between episodes are a separate task, and `docs/catalog.md` says so.
+
+Seeded totals: 6 profiles (2 enabled), 32 categories (6 + 5 + 6 + 6 + 6 + 3), 12 characters (4 each in `kids_edu`, `kids_life_skills` and `kids_english`).
+
+For each `youtube_account`, the value `youtube` is the existing stored login (the `oauth_tokens` row `youtube`). It goes to `kids_life_skills`, which continues the original kids channel. `kids_edu` also uses `youtube`, and `explainer` uses `youtube_explainer`.
+
+### R2. Schema additions — `0003_catalog.sql`
+
+Add to `profiles`:
+
+```sql
+productions_per_day INTEGER NOT NULL DEFAULT 3 CHECK (productions_per_day >= 0),
+youtube_account TEXT NOT NULL DEFAULT 'youtube' CHECK (youtube_account ~ '^youtube(_[a-z0-9]+)*$'),
+```
+
+Every statement of `0003` uses `IF NOT EXISTS` (`CREATE TABLE`, `CREATE INDEX`, `ADD COLUMN`) so `postgres_adopts_untracked_database` can rerun it; this is accepted from PR #2.
+
+`youtube_account` is the `oauth_tokens.provider` key of the YouTube login the profile publishes with. Profiles may share an account.
+
+### R3. Several active profiles — replaces §6 and the `STUDIO_PROFILE` parts of §3, §12
+
+- **Remove `STUDIO_PROFILE`**, `DEFAULT_PROFILE_ID`, `active_profile_id`, `AppState.profile_id` and `Config.productions_per_day`. A profile produces videos when `profiles.enabled` is TRUE. If `STUDIO_PROFILE` is set, print `⚠️  STUDIO_PROFILE is no longer used: enable profiles in the profiles table (docs/catalog.md)` at startup and ignore it.
+- `PublishProfile` gains `youtube_account: String`; `StudioProfile` gains `productions_per_day: u32`. Extend `load_profile`; a negative value is `Err`.
+- New in `src/db.rs`:
+  - `list_enabled_profiles(&self) -> Result<Vec<ProfileQuota>, sqlx::Error>`, with `pub struct ProfileQuota { pub id: String, pub productions_per_day: i64, pub youtube_account: String }` (in `src/models/job.rs`, `sqlx::FromRow`), `ORDER BY id`.
+  - `count_productions_today_by_profile(&self) -> Result<HashMap<String, i64>, sqlx::Error>`: every status, `created_at >= start_of_today_ts()`, `GROUP BY profile`.
+  - `last_production_at_by_profile(&self) -> Result<HashMap<String, i64>, sqlx::Error>`: `MAX(created_at)` per profile, every status.
+  - Keep `count_productions_today` (tests use it).
+- `src/studio.rs`:
+  - `should_create_production(producer_busy: bool, planner_busy: bool) -> bool` = `!producer_busy && !planner_busy`.
+  - New pure `choose_profile(profiles: &[ProfileQuota], authorized: &HashSet<String>, today: &HashMap<String, i64>, last: &HashMap<String, i64>) -> Option<String>`. It keeps profiles whose `youtube_account` is in `authorized` and whose today count (missing = 0) is `< productions_per_day`. Among those it picks the one with the fewest today, then the oldest last production (never produced comes first), then the lowest `id`.
+  - Scheduler loop, every 30 s: if `should_create_production`, read the three maps. An error on any read skips this tick. Build `authorized` from `oauth::has_auth_token(db, account)` for each distinct account. On `Some(id)`, call `create_production(&id, format!("Create a video of profile {}", id))` and queue the Producer job as in §6.
+  - A profile whose channel is not logged in is skipped, so no API credits are spent on a video that cannot be published.
+- `main.rs` startup:
+  1. Build the state.
+  2. `list_enabled_profiles`. If it is empty, stop with `No enabled profile: set enabled = TRUE on a row of the profiles table (see docs/catalog.md)`.
+  3. For each enabled profile, `load_profile` and `validate()`. Any error stops startup.
+  4. Print `🚀 Video Studio v{ver}`, then one line per enabled profile: `   🎬 {id} ({name}) | {per_day}/day | YouTube: {account} | categories: {n} | cast: {names or "narrator only"}`.
+  5. YouTube logins: for each distinct account of the enabled profiles, in id order, call `seed_from_env(db, account)`. Collect the accounts still not authorized and call `start_oauth_server(db, logins)` once with them.
+
+### R4. One YouTube login per account — `src/oauth.rs`, `src/uploader.rs`, `src/uploaders/youtube.rs`, `src/agents/publisher.rs`
+
+- Every function that uses the literal `"youtube"` takes `account: &str` and uses it as `oauth_tokens.provider`: `has_auth_token(db, account)`, `seed_from_env(db, account)`, `pending_login(db, account, code)`, `init_youtube_oauth(db, account, ...)`, `get_youtube_token(db, account)`. `refresh_youtube_token` keeps the row's provider. The rows stay separate: authorizing one account never authorizes another.
+- New pure `pub fn refresh_token_var(account: &str) -> String`: `youtube` → `YOUTUBE_REFRESH_TOKEN`; `youtube_<suffix>` → `YOUTUBE_REFRESH_TOKEN_<SUFFIX in upper case>` (for example `youtube_mystery` → `YOUTUBE_REFRESH_TOKEN_MYSTERY`). `YOUTUBE_CLIENT_ID` and `YOUTUBE_CLIENT_SECRET` are shared by every account.
+- `pub struct YoutubeLogin { pub account: String, pub profiles: Vec<String> }`. `start_oauth_server(db, logins: Vec<YoutubeLogin>)` spawns one task that logs the accounts in **one after the other**, because the callback port 8080 is shared. For each login it:
+  1. creates a new `state`;
+  2. calls `init_youtube_oauth`;
+  3. prints `Authorize YouTube account '{account}' for profile(s) {profiles joined by ", "}. In the Google screen, choose the channel these videos belong to:` followed by the URL;
+  4. awaits `serve_callback(db, account, state, addr)` until that login succeeds, then continues with the next.
+
+  A bind error prints the error and stops the task. The callback handler saves the token under the login's account.
+- `ChannelConfig::Youtube` gains `account: String`. The YouTube uploader calls `get_youtube_token(db, &account)`.
+- `publisher.rs`: extract `pub fn youtube_config(profile: &StudioProfile, cut: &FinalCut) -> ChannelConfig`, built from `publish_metadata` and `profile.publish.{youtube_category, made_for_kids, youtube_account}`. The `uploads` ledger is unchanged (`(production_id, "youtube")`): a production belongs to one profile, so it has one account.
+- `.env.example`: remove `STUDIO_PROFILE`; under `YOUTUBE_REFRESH_TOKEN`, add a comment that other accounts use `YOUTUBE_REFRESH_TOKEN_<SUFFIX>`, for example `YOUTUBE_REFRESH_TOKEN_MYSTERY`.
+
+### R5. Prompt changes for narrator-only profiles and story types — §8, §9
+
+- Planner rule 6 becomes `key_points: 2 to 4 short points the video must make, in order.` (no "true facts": a mystery's points are clues). Facts stay accurate through each profile's `content_rules` and category descriptions.
+- Writer rule 10 depends on the cast:
+  - with a cast, it stays as written;
+  - without a cast, it is `Give every person a short fixed look (age, build, hair, clothes) and repeat that look word for word in every visual_prompt where the person appears.`
+
+  Images are generated one by one, so repeating the look is the only way to keep a suspect recognizable across shots.
+
+### R6. Test matrix changes
+
+| ID | Change |
+|---|---|
+| S1 | Rewritten. `list_profile_ids` = `[cultivation_saga, explainer, kids_edu, kids_english, kids_life_skills, whodunit]`. All six load and `validate()`. Enabled are exactly `kids_life_skills` and `whodunit`. Enabled category counts per profile: kids_edu 6, explainer 5, kids_life_skills 6, kids_english 6, whodunit 6, cultivation_saga 3. `kids_life_skills` and `kids_english` casts equal the `kids_edu` cast (names, nicknames, spotlight, visual_template). `whodunit` and `cultivation_saga` casts are empty. Accounts: kids_edu and kids_life_skills `youtube`, explainer `youtube_explainer`, kids_english `youtube_english`, whodunit `youtube_mystery`, cultivation_saga `youtube_cultivation`. `whodunit` has made_for_kids FALSE and category `24`. |
+| S2 | Counts become `(6, 32, 12)`. |
+| S10 | Removed (`STUDIO_PROFILE` is removed). Replaced by S27. |
+| S14 | `scheduler_waits_for_producer_and_planner` uses the two-argument `should_create_production`. |
+| S15 | Asserts the new rule 6 text. |
+| S19 | Also asserts the narrator-only rule 10 text, and that the cast rule 10 text is absent. S18 asserts the cast rule 10 text, and that the narrator-only text is absent. |
+| S27 | New, unit, `studio.rs`: `choose_profile_balances_quota_and_authorization`. Cases: (a) A today 1/3 and B today 0/3, both authorized → B. (b) Both 0, A last at 100, B never produced → B. (c) Tie on everything → lowest id. (d) B's account not authorized → A. (e) A at its quota (3/3) and B not authorized → `None`. (f) A profile with `productions_per_day = 0` is never chosen. |
+| S28 | New, integration, `db.rs`: `postgres_enabled_profiles_and_counts_by_profile`. `list_enabled_profiles` returns `kids_life_skills` and `whodunit` with 3 and their accounts. Productions created today and yesterday for two profiles give the right `count_productions_today_by_profile` (today only) and `last_production_at_by_profile`. |
+| S29 | New, unit, `oauth.rs`: `refresh_token_var_per_account`. Maps `youtube`, `youtube_mystery` and `youtube_kids_2` as in R4. |
+| S30 | New, integration, `oauth.rs`: `postgres_youtube_accounts_are_separate`. An authorized `youtube_mystery` row → `has_auth_token(db, "youtube")` is false and `has_auth_token(db, "youtube_mystery")` is true. `seed_from_env(db, "youtube_mystery")` reads `YOUTUBE_REFRESH_TOKEN_MYSTERY`, not `YOUTUBE_REFRESH_TOKEN`. Existing oauth tests pass `"youtube"`. |
+| S31 | New, unit, `publisher.rs`: `youtube_config_uses_profile_account_and_metadata`. A whodunit-like fixture gives `account = youtube_mystery`, `made_for_kids = false`, category `24`, and the description and tags of `publish_metadata`. Add `fixtures::whodunit_profile()` (no cast, the R1 values). |
+
+Stress run: unchanged (`postgres_concurrent`, 20/20).
+
+### R7. Acceptance criteria changes
+
+- AC1: the catalog holds the 6 profiles of R1, exactly 2 of them enabled, with 32 categories and 12 characters (S1, S2).
+- AC4: startup refuses zero enabled profiles or an invalid enabled profile (G8 reads `main.rs`; S8).
+- AC3 `git grep` also covers `STUDIO_PROFILE` and `DEFAULT_PROFILE_ID` in `src/` and `.env.example`. The only allowed hit is the warning string in `main.rs`.
+- New AC11: each enabled profile publishes to its own `youtube_account`. The scheduler only starts videos for profiles whose account is logged in, and balances the daily quotas (S27-S31).
+
+### R8. Process for the returned pull request
+
+PR #2 failed G8 because the T2 Red commits are missing. Rebuild the `VS-2` history on top of the spec commits, with `git push --force-with-lease` to `VS-2` only. For each group of the commit plan:
+
+- commit `test(<group>): ... [red]`, with that group's matrix tests and minimal stubs: functions that compile but return a wrong value, never `todo!()`. Run the group's tests with a narrow filter and record one failure line per test;
+- then commit `feat|fix(<group>)` to make them pass.
+
+S6 keeps its own Red/Green pair. The R2–R5 changes belong to their groups:
+
+| Changes | Group |
+|---|---|
+| R1, R2 | `catalog-db` |
+| R3 | `entities` and `producer` |
+| R4 | new group `youtube-accounts`, after `metadata` |
+| R5 | `planner` and `writer` |
+
+
 ## Goal and background
 
 The user asked (translated): "Rewrite all agents, fix their prompts and context. Store in the database each topic / type / category used to create a video. Store the character list in the database too. I don't know video production, so decide the database and the prompts yourself."
