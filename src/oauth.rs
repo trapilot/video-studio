@@ -96,7 +96,7 @@ pub fn authorize_url(client_id: &str, state: &str) -> String {
             ("response_type", "code"),
             ("scope", "https://www.googleapis.com/auth/youtube.upload"),
             ("access_type", "offline"),
-            ("prompt", "consent"),
+            ("prompt", "select_account consent"),
             ("state", state),
         ],
     )

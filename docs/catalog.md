@@ -152,4 +152,4 @@ Turn a video type on or off: `UPDATE profiles SET enabled = TRUE WHERE id = 'kid
 
 `cultivation_saga` is stored disabled for later: the pipeline still makes vertical 9:16 videos of at most 10 minutes, and true long-form 16:9 episodes with continuity between episodes are a separate task.
 
-A profile publishes only when its YouTube account is logged in: at startup the studio opens one Google login per missing account (or reads `YOUTUBE_REFRESH_TOKEN_<SUFFIX>`), and the scheduler skips profiles whose account has no login.
+A profile publishes only when its YouTube account is logged in: at startup the studio opens one Google login per missing account (or reads `YOUTUBE_REFRESH_TOKEN_<SUFFIX>`), and the scheduler skips profiles whose account has no login. Each account must be a DIFFERENT Google account and channel: the upload-only scope cannot list channels, so the studio cannot check it. The login page always shows the account picker, so choose the right one each time.

@@ -127,6 +127,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             logins.push(oauth::YoutubeLogin { account, profiles });
         }
     }
+    if logins.len() > 1 {
+        println!("🔑 YouTube: {} accounts need a login. Choose a DIFFERENT Google account and channel for each one.", logins.len());
+    }
     oauth::start_oauth_server(&state.services.db, logins).await;
 
     let recovered = state.services.db.recover_interrupted_jobs().await?;
