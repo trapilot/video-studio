@@ -1570,6 +1570,27 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_concurrent_cast_insert_single_winner() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+
+        // 20 callers, each with a different cast of 3: exactly one may store its cast.
+        let results = futures::future::join_all((0..20).map(|i| {
+            let names = [format!("A{i}"), format!("B{i}"), format!("C{i}")];
+            async move {
+                let cast = designed_cast(&[names[0].as_str(), names[1].as_str(), names[2].as_str()]);
+                db.insert_cast_if_empty("kids_life_skills", &cast).await.unwrap()
+            }
+        }))
+        .await;
+
+        assert_eq!(results.iter().filter(|stored| **stored).count(), 1);
+        assert_eq!(db.count_characters("kids_life_skills").await.unwrap(), 3);
+        test.drop_schema().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
     async fn postgres_insert_cast_if_empty_once() {
         let test = TestDb::new().await;
         let db = &test.db;
