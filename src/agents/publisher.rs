@@ -23,11 +23,13 @@ impl Agent for PublisherAgent {
             serde_json::from_str(&job.payload)
             .map_err(|e| AgentError::Decode(e.to_string()))?;
 
+        let (description, tags) = publish_metadata(&profile, &final_cut);
+
         let mut configs = HashMap::new();
         configs.insert(uploader::Channel::Youtube, uploader::ChannelConfig::Youtube {
             category_id: profile.publish.youtube_category.clone(),
-            tags: profile.publish.tags.clone(),
-            description: profile.publish.description.clone(),
+            tags,
+            description,
             made_for_kids: profile.publish.made_for_kids,
         });
         configs.insert(uploader::Channel::Tiktok, uploader::ChannelConfig::Tiktok {
@@ -87,10 +89,37 @@ impl Agent for PublisherAgent {
         Ok(())
     }
 }
+/// YouTube limits: description 5000 bytes, tags 500 characters in total.
+const MAX_DESCRIPTION_CHARS: usize = 4900;
+const MAX_TAG_CHARS: usize = 450;
+
 /// Description and tags of a video: its own (from the Writer) merged with the
 /// channel's (from the profile).
-pub fn publish_metadata(_profile: &StudioProfile, _cut: &FinalCut) -> (String, Vec<String>) {
-    (String::new(), vec![])
+pub fn publish_metadata(profile: &StudioProfile, cut: &FinalCut) -> (String, Vec<String>) {
+    let hashtag_line = cut.hashtags.iter().map(|t| format!("#{}", t)).collect::<Vec<_>>().join(" ");
+    let description = [cut.description.trim(), profile.publish.description.trim(), hashtag_line.as_str()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+        .replace(['<', '>'], "");
+    let description = helper::truncate_chars(&description, MAX_DESCRIPTION_CHARS);
+
+    let mut tags: Vec<String> = Vec::new();
+    let mut used = 0;
+    for tag in profile.publish.tags.iter().chain(cut.hashtags.iter()) {
+        if tags.iter().any(|t| t.to_lowercase() == tag.to_lowercase()) {
+            continue;
+        }
+        let cost = tag.chars().count() + 1;
+        if used + cost > MAX_TAG_CHARS {
+            break;
+        }
+        used += cost;
+        tags.push(tag.clone());
+    }
+
+    (description, tags)
 }
 
 #[cfg(test)]

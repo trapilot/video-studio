@@ -214,8 +214,8 @@ fn timeline_from(storyboard: &Storyboard, clips: Vec<Clip>, output: &str) -> Tim
         video_path: format!("{}/video.mp4", output),
         subtitle_path: format!("{}/subtitle.ass", output),
         clips,
-        description: String::new(),
-        hashtags: vec![],
+        description: storyboard.description.clone(),
+        hashtags: storyboard.hashtags.clone(),
     }
 }
 

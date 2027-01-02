@@ -262,8 +262,8 @@ fn final_cut(timeline: &Timeline) -> FinalCut {
     FinalCut {
         title: timeline.title.clone(),
         video_path: timeline.final_path.clone(),
-        description: String::new(),
-        hashtags: vec![],
+        description: timeline.description.clone(),
+        hashtags: timeline.hashtags.clone(),
     }
 }
 
