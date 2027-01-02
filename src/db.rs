@@ -783,23 +783,20 @@ impl DbManager {
         production_id: &str,
         category_id: &str,
     ) -> Result<Option<String>, sqlx::Error> {
-        let exists: Option<Option<String>> = sqlx::query_scalar("SELECT category_id FROM productions WHERE id = $1")
-            .bind(production_id)
-            .fetch_optional(&self.pool)
-            .await?;
-        match exists {
-            None => Ok(None),
-            Some(Some(stored)) => Ok(Some(stored)),
-            Some(None) => {
-                sqlx::query("UPDATE productions SET category_id = $1, updated_at = $2 WHERE id = $3")
-                    .bind(category_id)
-                    .bind(chrono::Utc::now().timestamp())
-                    .bind(production_id)
-                    .execute(&self.pool)
-                    .await?;
-                Ok(Some(category_id.to_string()))
-            }
-        }
+        let stored: Option<Option<String>> = sqlx::query_scalar(
+            r#"
+            UPDATE productions
+            SET category_id = COALESCE(category_id, $1), updated_at = $2
+            WHERE id = $3
+            RETURNING category_id
+            "#,
+        )
+        .bind(category_id)
+        .bind(chrono::Utc::now().timestamp())
+        .bind(production_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(stored.flatten())
     }
 
     /// Category of a production (`None` when unset or the production is missing).
