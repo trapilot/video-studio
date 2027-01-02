@@ -985,7 +985,7 @@ mod tests {
 
     /// A claimed job of `agent`, in a fresh production.
     async fn claimed(db: &DbManager, agent: AgentType) -> Job {
-        let production = db.create_production("kids_edu", "t".into()).await.unwrap();
+        let production = db.create_production("kids_life_skills", "t".into()).await.unwrap();
         db.create_job(production, AgentType::Producer, agent.clone(), "{}".into()).await.unwrap();
         db.claim_job(&[agent]).await.unwrap().expect("job claimable")
     }
@@ -1017,16 +1017,16 @@ mod tests {
         let db = &test.db;
 
         // Topic history is per profile and skips failed productions.
-        let kids = db.create_production("kids_edu", "t".into()).await.unwrap();
+        let kids = db.create_production("kids_life_skills", "t".into()).await.unwrap();
         db.save_topic(&kids, "Why stars twinkle".into()).await.unwrap();
-        let failed = db.create_production("kids_edu", "t".into()).await.unwrap();
+        let failed = db.create_production("kids_life_skills", "t".into()).await.unwrap();
         db.save_topic(&failed, "Broken".into()).await.unwrap();
         db.set_production_status(&failed, ProductionStatus::Failed).await.unwrap();
-        let other = db.create_production("explainer", "t".into()).await.unwrap();
+        let other = db.create_production("whodunit", "t".into()).await.unwrap();
         db.save_topic(&other, "How batteries work".into()).await.unwrap();
 
-        assert_eq!(db.get_recent_topics("kids_edu", 30, 10).await.unwrap(), vec!["Why stars twinkle"]);
-        assert_eq!(db.get_production_profile(&other).await.unwrap().as_deref(), Some("explainer"));
+        assert_eq!(db.get_recent_topics("kids_life_skills", 30, 10).await.unwrap(), vec!["Why stars twinkle"]);
+        assert_eq!(db.get_production_profile(&other).await.unwrap().as_deref(), Some("whodunit"));
 
         // A retried job waits for its backoff before it can be claimed again.
         db.create_job(kids.clone(), agent::AgentType::Producer, agent::AgentType::Planner, "{}".into()).await.unwrap();
@@ -1059,7 +1059,7 @@ mod tests {
         let test = TestDb::new().await;
         let db = &test.db;
 
-        let production = db.create_production("kids_edu", "t".into()).await.unwrap();
+        let production = db.create_production("kids_life_skills", "t".into()).await.unwrap();
         for _ in 0..20 {
             db.create_job(production.clone(), agent::AgentType::Producer, agent::AgentType::Planner, "{}".into()).await.unwrap();
         }
@@ -1085,10 +1085,10 @@ mod tests {
     #[ignore = "needs TEST_DATABASE_URL"]
     async fn postgres_schema_applies_twice() {
         let test = TestDb::new().await;
-        let production = test.db.create_production("kids_edu", "t".into()).await.unwrap();
+        let production = test.db.create_production("kids_life_skills", "t".into()).await.unwrap();
 
         let again = DbManager::with_options(test.options.clone()).await.unwrap();
-        assert_eq!(again.get_production_profile(&production).await.unwrap().as_deref(), Some("kids_edu"));
+        assert_eq!(again.get_production_profile(&production).await.unwrap().as_deref(), Some("kids_life_skills"));
         assert_eq!(applied_migrations(&again).await, MIGRATOR.iter().count());
 
         again.pool.close().await;
@@ -1116,10 +1116,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(encoding, "UTF8");
-        let production = db.create_production("kids_edu", "t".into()).await.unwrap();
+        let production = db.create_production("kids_life_skills", "t".into()).await.unwrap();
 
         let again = DbManager::with_options(options).await.unwrap();
-        assert_eq!(again.get_production_profile(&production).await.unwrap().as_deref(), Some("kids_edu"));
+        assert_eq!(again.get_production_profile(&production).await.unwrap().as_deref(), Some("kids_life_skills"));
 
         again.pool.close().await;
         db.pool.close().await;
@@ -1145,11 +1145,11 @@ mod tests {
     #[ignore = "needs TEST_DATABASE_URL"]
     async fn postgres_adopts_untracked_database() {
         let test = TestDb::new().await;
-        let production = test.db.create_production("kids_edu", "t".into()).await.unwrap();
+        let production = test.db.create_production("kids_life_skills", "t".into()).await.unwrap();
         sqlx::query("DROP TABLE _sqlx_migrations").execute(&test.db.pool).await.unwrap();
 
         let again = DbManager::with_options(test.options.clone()).await.unwrap();
-        assert_eq!(again.get_production_profile(&production).await.unwrap().as_deref(), Some("kids_edu"));
+        assert_eq!(again.get_production_profile(&production).await.unwrap().as_deref(), Some("kids_life_skills"));
         assert_eq!(applied_migrations(&again).await, MIGRATOR.iter().count());
 
         again.pool.close().await;
@@ -1181,7 +1181,7 @@ mod tests {
         let db = &test.db;
         assert!(!db.agent_is_busy(agent::AgentType::Planner).await.unwrap());
 
-        let production = db.create_production("kids_edu", "t".into()).await.unwrap();
+        let production = db.create_production("kids_life_skills", "t".into()).await.unwrap();
         db.create_job(production, agent::AgentType::Producer, agent::AgentType::Planner, "{}".into()).await.unwrap();
         assert!(db.agent_is_busy(agent::AgentType::Planner).await.unwrap());
 
@@ -1262,7 +1262,7 @@ mod tests {
     async fn postgres_claim_only_agents_with_capacity() {
         let test = TestDb::new().await;
         let db = &test.db;
-        let production = db.create_production("kids_edu", "t".into()).await.unwrap();
+        let production = db.create_production("kids_life_skills", "t".into()).await.unwrap();
         db.create_job(production.clone(), AgentType::Planner, AgentType::Builder, "{}".into()).await.unwrap();
         db.create_job(production, AgentType::Planner, AgentType::Writer, "{}".into()).await.unwrap();
 

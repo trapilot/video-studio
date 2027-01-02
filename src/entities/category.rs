@@ -32,7 +32,7 @@ pub fn choose_next<'a>(categories: &'a [Category], last_used: &HashMap<String, i
 pub(crate) fn category(id: &str, sort_order: i32) -> Category {
     Category {
         id: id.to_string(),
-        profile_id: "kids_edu".to_string(),
+        profile_id: "kids_life_skills".to_string(),
         enabled: true,
         sort_order,
         name: format!("Name {}", id),
