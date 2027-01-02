@@ -147,6 +147,12 @@ pub struct Brief {
     pub main_character: String,
     pub spotlight_characters: Vec<String>,
     pub supporting_characters: Vec<String>,
+    /// One-sentence hook.
+    #[serde(skip)]
+    pub angle: String,
+    /// 2-4 points the video must make, in order.
+    #[serde(skip)]
+    pub key_points: Vec<String>,
 }
 
 /// Payload the Producer hands to the Planner. Informational: the Planner reads
@@ -421,6 +427,20 @@ mod tests {
         assert_eq!(brief.main_character, "Quốc Khánh");
         assert_eq!(brief.spotlight_characters, vec!["Quốc Khánh"]);
         assert_eq!(brief.supporting_characters, vec!["Nam"]);
+    }
+
+    #[test]
+    fn brief_round_trips_new_fields() {
+        let brief = Brief {
+            topic: "Why is the sky blue?".into(),
+            angle: "Sunlight hides a rainbow".into(),
+            key_points: vec!["Light has colors".into(), "Blue scatters most".into()],
+            ..Brief::default()
+        };
+        let back: Brief = serde_json::from_str(&serde_json::to_string(&brief).unwrap()).unwrap();
+        assert_eq!(back.angle, brief.angle);
+        assert_eq!(back.key_points, brief.key_points);
+        assert_eq!(back.topic, brief.topic);
     }
 
     #[test]
