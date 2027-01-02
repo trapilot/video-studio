@@ -156,7 +156,7 @@ where
 mod tests {
     use super::*;
     use crate::db::test_support::TestDb;
-    use crate::entities::profile::fixtures::{kids_profile, whodunit_profile};
+    use crate::entities::profile::fixtures::kids_profile;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// What a well-behaved LLM answers for `n` characters.
