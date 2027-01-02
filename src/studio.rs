@@ -1,11 +1,12 @@
 
 use std::sync::Arc;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::AppState;
 use crate::agent;
 use crate::agents;
 use crate::models;
+use crate::models::ProfileQuota;
 
 
 struct AgentEntry {
@@ -173,5 +174,74 @@ impl Studio {
                 tokio::time::sleep(std::time::Duration::from_secs(30)).await;
             }
         });
+    }
+}
+
+/// The scheduler starts a production only while no Producer or Planner job is
+/// open, so it never runs two at once.
+pub fn should_create_production(_producer_busy: bool, _planner_busy: bool) -> bool {
+    true
+}
+
+/// The profile that should produce the next video: its YouTube account is
+/// logged in and its daily quota is not reached; fewest videos today first,
+/// then the oldest last production (never produced first), then the lowest id.
+pub fn choose_profile(
+    profiles: &[ProfileQuota],
+    _authorized: &HashSet<String>,
+    _today: &HashMap<String, i64>,
+    _last: &HashMap<String, i64>,
+) -> Option<String> {
+    profiles.first().map(|p| p.id.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scheduler_waits_for_producer_and_planner() {
+        assert!(!should_create_production(true, false));
+        assert!(!should_create_production(false, true));
+        assert!(!should_create_production(true, true));
+        assert!(should_create_production(false, false));
+    }
+
+    fn quota(id: &str, per_day: i64, account: &str) -> ProfileQuota {
+        ProfileQuota { id: id.into(), productions_per_day: per_day, youtube_account: account.into() }
+    }
+
+    fn counts(pairs: &[(&str, i64)]) -> HashMap<String, i64> {
+        pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    }
+
+    fn accounts(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn choose_profile_balances_quota_and_authorization() {
+        let ab = [quota("a", 3, "youtube_a"), quota("b", 3, "youtube_b")];
+        let both = accounts(&["youtube_a", "youtube_b"]);
+        let pick = |profiles: &[ProfileQuota], auth: &HashSet<String>, today, last| choose_profile(profiles, auth, &counts(today), &counts(last));
+
+        // (a) A has made 1 today, B none: B.
+        assert_eq!(pick(&ab, &both, &[("a", 1)], &[("a", 50)]).as_deref(), Some("b"));
+        // (b) Both 0 today, A last at 100, B never produced: B.
+        assert_eq!(pick(&ab, &both, &[], &[("a", 100)]).as_deref(), Some("b"));
+        // The older last production wins when both have one.
+        assert_eq!(pick(&ab, &both, &[], &[("a", 100), ("b", 200)]).as_deref(), Some("a"));
+        // (c) Tie on everything: the lowest id, whatever the input order.
+        let ba = [quota("b", 3, "youtube_b"), quota("a", 3, "youtube_a")];
+        assert_eq!(pick(&ba, &both, &[], &[]).as_deref(), Some("a"));
+        // (d) B's account is not logged in: A.
+        assert_eq!(pick(&ab, &accounts(&["youtube_a"]), &[("a", 2)], &[]).as_deref(), Some("a"));
+        // (e) A at its quota and B not logged in: nobody.
+        assert_eq!(pick(&ab, &accounts(&["youtube_a"]), &[("a", 3)], &[]), None);
+        // (f) A profile with no daily quota is never chosen.
+        let zero = [quota("a", 0, "youtube_a")];
+        assert_eq!(pick(&zero, &both, &[], &[]), None);
+        // Nothing enabled.
+        assert_eq!(pick(&[], &both, &[], &[]), None);
     }
 }

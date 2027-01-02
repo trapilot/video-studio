@@ -808,6 +808,21 @@ impl DbManager {
         Ok(stored.flatten())
     }
 
+    /// Enabled profiles with their daily quota and YouTube account, by id.
+    pub async fn list_enabled_profiles(&self) -> Result<Vec<ProfileQuota>, sqlx::Error> {
+        Ok(vec![])
+    }
+
+    /// Productions created today (local day), per profile, any status.
+    pub async fn count_productions_today_by_profile(&self) -> Result<HashMap<String, i64>, sqlx::Error> {
+        Ok(HashMap::new())
+    }
+
+    /// Creation time of the latest production of each profile, any status.
+    pub async fn last_production_at_by_profile(&self) -> Result<HashMap<String, i64>, sqlx::Error> {
+        Ok(HashMap::new())
+    }
+
     pub async fn agent_is_busy(
         &self,
         agent: agent::AgentType,
@@ -1430,6 +1445,31 @@ mod tests {
         assert_eq!(winners.len(), 1, "every caller sees the same category: {winners:?}");
         let stored = db.get_production_category(&id).await.unwrap().unwrap();
         assert!(winners.contains(&stored));
+        test.drop_schema().await;
+    }
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_enabled_profiles_and_counts_by_profile() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+
+        let enabled = db.list_enabled_profiles().await.unwrap();
+        let summary: Vec<_> = enabled.iter().map(|p| (p.id.as_str(), p.productions_per_day, p.youtube_account.as_str())).collect();
+        assert_eq!(summary, [("kids_life_skills", 3, "youtube"), ("whodunit", 3, "youtube_mystery")]);
+
+        let now = chrono::Utc::now().timestamp();
+        let yesterday = now - 2 * 24 * 60 * 60;
+        production_with(db, "kids_life_skills", None, "completed", now).await;
+        production_with(db, "kids_life_skills", None, "failed", now - 5).await;
+        production_with(db, "kids_life_skills", None, "completed", yesterday).await;
+        production_with(db, "whodunit", None, "completed", yesterday).await;
+
+        let today = db.count_productions_today_by_profile().await.unwrap();
+        assert_eq!(today, HashMap::from([("kids_life_skills".to_string(), 2)]));
+
+        let last = db.last_production_at_by_profile().await.unwrap();
+        assert_eq!(last, HashMap::from([("kids_life_skills".to_string(), now), ("whodunit".to_string(), yesterday)]));
+
         test.drop_schema().await;
     }
 }
