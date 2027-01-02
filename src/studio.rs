@@ -151,7 +151,7 @@ impl Studio {
                     .unwrap_or(i64::MAX);
 
                 if !planner_busy && today_count < productions_per_day {
-                    match db.create_production(state.profile.id, format!("Create {}", state.profile.format)).await {
+                    match db.create_production(&state.profile_id, format!("Create a video of profile {}", state.profile_id)).await {
                         Ok(production_id) => {
 
                             let job = db.create_job(

@@ -24,9 +24,9 @@ impl Agent for PublisherAgent {
 
         let mut configs = HashMap::new();
         configs.insert(uploader::Channel::Youtube, uploader::ChannelConfig::Youtube {
-            category_id: profile.publish.youtube_category.to_string(),
-            tags: profile.publish.tags.iter().map(|t| t.to_string()).collect(),
-            description: profile.publish.description.to_string(),
+            category_id: profile.publish.youtube_category.clone(),
+            tags: profile.publish.tags.clone(),
+            description: profile.publish.description.clone(),
             made_for_kids: profile.publish.made_for_kids,
         });
         configs.insert(uploader::Channel::Tiktok, uploader::ChannelConfig::Tiktok {

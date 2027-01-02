@@ -1,7 +1,10 @@
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 
+use std::collections::HashMap;
+
 use crate::agent;
+use crate::entities::{Category, StudioProfile};
 use crate::models::*;
 
 
@@ -630,6 +633,45 @@ impl DbManager {
             .await
     }
 
+    /// A profile (enabled or not) with all its characters in `sort_order, id`
+    /// order. Does not call `validate`.
+    pub async fn load_profile(&self, _id: &str) -> Result<Option<StudioProfile>, String> {
+        Err("load_profile is not implemented".to_string())
+    }
+
+    pub async fn list_profile_ids(&self) -> Result<Vec<String>, sqlx::Error> {
+        Ok(vec![])
+    }
+
+    /// One category, enabled or not.
+    pub async fn load_category(&self, _id: &str) -> Result<Option<Category>, sqlx::Error> {
+        Ok(None)
+    }
+
+    pub async fn list_enabled_categories(&self, _profile_id: &str) -> Result<Vec<Category>, sqlx::Error> {
+        Ok(vec![])
+    }
+
+    /// When each category of the profile was last used by a production that did not fail.
+    pub async fn category_last_used(&self, _profile_id: &str) -> Result<HashMap<String, i64>, sqlx::Error> {
+        Ok(HashMap::new())
+    }
+
+    /// Store the category of a production. The first assignment wins: later
+    /// calls return the stored value unchanged. `None` = no such production.
+    pub async fn assign_production_category(
+        &self,
+        _production_id: &str,
+        category_id: &str,
+    ) -> Result<Option<String>, sqlx::Error> {
+        Ok(Some(category_id.to_string()))
+    }
+
+    /// Category of a production (`None` when unset or the production is missing).
+    pub async fn get_production_category(&self, _production_id: &str) -> Result<Option<String>, sqlx::Error> {
+        Ok(None)
+    }
+
     pub async fn agent_is_busy(
         &self,
         agent: agent::AgentType,
@@ -1079,6 +1121,154 @@ mod tests {
 
         assert!(db.complete_production(&job, "DONE".into()).await.is_err());
 
+        test.drop_schema().await;
+    }
+    /// Make a production of `profile` with a category, a status and a creation time.
+    async fn production_with(db: &DbManager, profile: &str, category: Option<&str>, status: &str, created_at: i64) -> String {
+        let id = db.create_production(profile, "t".into()).await.unwrap();
+        sqlx::query("UPDATE productions SET category_id = $1, status = $2, created_at = $3 WHERE id = $4")
+            .bind(category)
+            .bind(status)
+            .bind(created_at)
+            .bind(&id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        id
+    }
+
+    async fn count(db: &DbManager, table: &str) -> i64 {
+        sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_seeded_catalog_loads() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+
+        assert_eq!(
+            db.list_profile_ids().await.unwrap(),
+            ["cultivation_saga", "kids_english", "kids_life_skills", "whodunit"]
+        );
+        assert!(db.load_profile("kids_edu").await.unwrap().is_none());
+        assert!(db.load_profile("explainer").await.unwrap().is_none());
+
+        let mut loaded = Vec::new();
+        for id in ["kids_life_skills", "kids_english", "whodunit", "cultivation_saga"] {
+            let profile = db.load_profile(id).await.unwrap().unwrap_or_else(|| panic!("{id} is seeded"));
+            profile.validate().unwrap();
+            loaded.push(profile);
+        }
+        let [life, english, whodunit, saga] = <[StudioProfile; 4]>::try_from(loaded).unwrap();
+
+        assert_eq!(
+            [life.enabled, english.enabled, whodunit.enabled, saga.enabled],
+            [true, false, true, false]
+        );
+        assert_eq!(
+            [&life.publish.youtube_account, &english.publish.youtube_account, &whodunit.publish.youtube_account, &saga.publish.youtube_account],
+            ["youtube", "youtube_english", "youtube_mystery", "youtube_cultivation"]
+        );
+        assert!(!whodunit.publish.made_for_kids && whodunit.publish.youtube_category == "24");
+        assert!(life.publish.made_for_kids && life.publish.youtube_category == "27");
+        assert_eq!(life.productions_per_day, 3);
+        assert_eq!(saga.productions_per_day, 1);
+        assert_eq!(saga.duration_secs, (480, 600));
+        assert_eq!(whodunit.shot_count, (8, 14));
+        assert!(life.content_rules.contains(&"No Chinese elements.".to_string()));
+
+        for kids in [&life, &english] {
+            assert_eq!(kids.cast.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Quốc Khánh", "Hoàng Yến", "Nam", "Diễm Sương"]);
+            assert_eq!(kids.cast.iter().map(|c| c.nickname.as_str()).collect::<Vec<_>>(), ["Bin", "Hoàng Yến", "Nam", "Suong"]);
+            assert_eq!(kids.cast.iter().map(|c| c.spotlight).collect::<Vec<_>>(), [true, false, false, false]);
+            assert!(!kids.cast[0].visual_anchor().contains("{age}"));
+            assert_eq!(kids.cast[0].voice(), None);
+        }
+        let fields = |p: &StudioProfile| p.cast.iter().map(|c| format!("{:?}", c)).collect::<Vec<_>>();
+        assert_eq!(fields(&life), fields(&english), "same family, field by field");
+        assert!(whodunit.cast.is_empty() && saga.cast.is_empty());
+
+        let counts = |profile: &'static str| async move { db.list_enabled_categories(profile).await.unwrap() };
+        let life_categories = counts("kids_life_skills").await;
+        assert_eq!(life_categories.len(), 6);
+        assert_eq!(life_categories[0].id, "life_healthy_habits");
+        assert!(life_categories.windows(2).all(|p| p[0].sort_order < p[1].sort_order));
+        assert!(life_categories.iter().all(|c| !c.structure.is_empty() && !c.example_topics.is_empty()));
+        assert_eq!(counts("kids_english").await.len(), 6);
+        assert_eq!(counts("whodunit").await.len(), 6);
+        assert_eq!(counts("cultivation_saga").await.len(), 3);
+
+        assert_eq!(db.load_category("life_staying_safe").await.unwrap().unwrap().profile_id, "kids_life_skills");
+
+        // A disabled category is still loadable, but no longer offered.
+        sqlx::query("UPDATE categories SET enabled = FALSE WHERE id = 'life_staying_safe'").execute(&db.pool).await.unwrap();
+        assert!(!db.load_category("life_staying_safe").await.unwrap().unwrap().enabled);
+        assert_eq!(counts("kids_life_skills").await.len(), 5);
+
+        test.drop_schema().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_seed_is_idempotent() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+        let before = (count(db, "profiles").await, count(db, "categories").await, count(db, "characters").await);
+        assert_eq!(before, (4, 21, 8));
+
+        let seed = MIGRATOR.iter().find(|m| m.version == 4).expect("migration 0004");
+        sqlx::raw_sql(AssertSqlSafe(seed.sql.as_str().to_string())).execute(&db.pool).await.unwrap();
+
+        assert_eq!((count(db, "profiles").await, count(db, "categories").await, count(db, "characters").await), before);
+        test.drop_schema().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_unknown_profile_is_none() {
+        let test = TestDb::new().await;
+        assert!(test.db.load_profile("nope").await.unwrap().is_none());
+        assert!(test.db.load_category("nope").await.unwrap().is_none());
+        test.drop_schema().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_category_last_used_ignores_failed_and_other_profiles() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+
+        production_with(db, "kids_life_skills", Some("life_healthy_habits"), "completed", 100).await;
+        production_with(db, "kids_life_skills", Some("life_feelings_kindness"), "running", 200).await;
+        production_with(db, "kids_life_skills", Some("life_staying_safe"), "failed", 300).await;
+        production_with(db, "whodunit", Some("whodunit_home"), "completed", 400).await;
+        production_with(db, "kids_life_skills", None, "completed", 500).await;
+        // The latest use of a category counts.
+        production_with(db, "kids_life_skills", Some("life_healthy_habits"), "completed", 50).await;
+
+        let used = db.category_last_used("kids_life_skills").await.unwrap();
+        assert_eq!(used, HashMap::from([("life_healthy_habits".to_string(), 100), ("life_feelings_kindness".to_string(), 200)]));
+        test.drop_schema().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_category_assignment_first_wins() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+        let id = db.create_production("kids_life_skills", "t".into()).await.unwrap();
+        assert_eq!(db.get_production_category(&id).await.unwrap(), None);
+
+        assert_eq!(db.assign_production_category(&id, "life_healthy_habits").await.unwrap().as_deref(), Some("life_healthy_habits"));
+        assert_eq!(db.assign_production_category(&id, "life_staying_safe").await.unwrap().as_deref(), Some("life_healthy_habits"));
+        assert_eq!(db.get_production_category(&id).await.unwrap().as_deref(), Some("life_healthy_habits"));
+
+        assert_eq!(db.assign_production_category("missing", "life_staying_safe").await.unwrap(), None);
+        assert_eq!(db.get_production_category("missing").await.unwrap(), None);
         test.drop_schema().await;
     }
 }

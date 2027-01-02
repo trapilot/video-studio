@@ -287,7 +287,7 @@ pub const MAX_IMAGE_PROMPT_CHARS: usize = 2000;
 
 impl Shot {
     /// Full image prompt: the profile's art style, the Writer's description of
-    /// the shot, each actor's look from their character file, the setting and
+    /// the shot, each actor's look from the character's `visual_template`, the setting and
     /// the camera. Every shot shares the style and character looks, so the
     /// images stay consistent.
     pub fn image_prompt(&self, profile: &super::StudioProfile) -> String {
@@ -305,7 +305,7 @@ impl Shot {
             .collect::<Vec<_>>();
 
         let mut parts = vec![
-            profile.visual_style.to_string(),
+            profile.visual_style.clone(),
             self.visual_prompt.trim().to_string(),
         ];
         if !actors.is_empty() {
@@ -330,7 +330,7 @@ impl Shot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entities::profile_by_id;
+    use crate::entities::profile::fixtures::kids_profile;
 
     fn shot(actors: Vec<Actor>) -> Shot {
         Shot {
@@ -376,14 +376,13 @@ mod tests {
 
     #[test]
     fn image_prompt_uses_style_shot_and_character_look() {
-        crate::entities::character::init_for_tests();
-        let kids = profile_by_id("kids_edu").unwrap();
+        let kids = kids_profile();
         let bin = &kids.cast()[0];
 
         let p = shot(vec![Actor { character: "Bin".into(), action: "pointing".into(), emotion: "amazed".into(), position: Position::Center }])
-            .image_prompt(kids);
+            .image_prompt(&kids);
 
-        assert!(p.starts_with(kids.visual_style));
+        assert!(p.starts_with(&kids.visual_style));
         assert!(p.contains("Bin looks up at the night sky"));
         assert!(p.contains(&bin.visual_anchor()[..40]), "actor look from the character file");
         assert!(p.contains("backyard"));

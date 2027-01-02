@@ -70,7 +70,7 @@ impl Agent for BuilderAgent {
 
         let timeline: Timeline = self.execute(
                 &state,
-                profile,
+                profile.clone(),
                 &storyboard,
                 output_path,
             )
@@ -93,7 +93,7 @@ impl BuilderAgent {
     async fn execute(
         &self,
         state: &Arc<AppState>,
-        profile: &'static StudioProfile,
+        profile: Arc<StudioProfile>,
         storyboard: &Storyboard,
         target_path: String
     ) -> Result<Timeline, String> {
@@ -107,6 +107,7 @@ impl BuilderAgent {
             let providers = state.services.providers.clone();
             let config = state.config.clone();
             let target_path = target_path.clone();
+            let profile = profile.clone();
 
             {
                 tasks.spawn(async move {
@@ -118,7 +119,7 @@ impl BuilderAgent {
                     
                     if !exists_image {
                         text_to_image(
-                            shot.image_prompt(profile),
+                            shot.image_prompt(&profile),
                             seed,
                             assets.clone(),
                             config.clone(),
@@ -130,7 +131,7 @@ impl BuilderAgent {
                         text_to_audio(
                             shot.dialogues.clone(),
                             assets.clone(),
-                            profile,
+                            &profile,
                             config.clone(),
                             providers.clone()
                         ).await.map_err(|e| format!("Shot {} audio: {}", shot.shot_id, e))?;
@@ -312,7 +313,7 @@ impl TtsEngine {
 async fn text_to_audio(
     dialogues: Vec<Dialogue>,
     assets: ShotAssets,
-    profile: &'static StudioProfile,
+    profile: &StudioProfile,
     config: Arc<config::Config>,
     providers: Arc<provider::ProviderManager>,
 ) -> Result<(), String> {
@@ -320,7 +321,7 @@ async fn text_to_audio(
         return Err("Shot has no dialogue".to_string());
     }
 
-    let engine = TtsEngine::detect(profile.language);
+    let engine = TtsEngine::detect(&profile.language);
     let final_path = assets.audio_path.clone();
     let root_path = assets.root_path.clone();
     let count = dialogues.len();

@@ -20,8 +20,8 @@ use std::sync::Arc;
 pub struct AppState {
     pub services: Arc<Services>,
     pub config: Arc<config::Config>,
-    /// Profile for new productions (`STUDIO_PROFILE`). Running productions use their own.
-    pub profile: &'static entities::StudioProfile,
+    /// Profile id for new productions (temporary: replaced by the enabled profiles of the catalog).
+    pub profile_id: String,
 }
 
 pub struct Services {
@@ -31,7 +31,7 @@ pub struct Services {
 }
 
 impl AppState {
-    pub async fn build(profile: &'static entities::StudioProfile) -> Result<Self, Box<dyn std::error::Error>> {
+    pub async fn build() -> Result<Self, Box<dyn std::error::Error>> {
         // The URL holds the password: never print it.
         let db_url = std::env::var("DATABASE_URL")
             .ok()
@@ -71,7 +71,7 @@ impl AppState {
         Ok(Self {
             services,
             config: Arc::new(config::build_config()),
-            profile,
+            profile_id: std::env::var("STUDIO_PROFILE").unwrap_or_else(|_| "kids_life_skills".to_string()),
         })
     }
 }
@@ -79,21 +79,8 @@ impl AppState {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {   
     dotenvy::dotenv().ok(); 
-    let data_dir = std::env::var("STUDIO_DATA_DIR")
-        .unwrap_or_else(|_| entities::character::DEFAULT_DATA_DIR.to_string());
-    entities::character::init(&data_dir)?;
-    let profile = entities::active_profile()?;
-
-    let cast = profile.enabled_cast().map(|c| c.name.as_str()).collect::<Vec<_>>();
-    println!(
-        "🚀 Video Studio v{} | profile: {} ({}) | cast: {}",
-        env!("CARGO_PKG_VERSION"),
-        profile.id,
-        profile.name,
-        if cast.is_empty() { "narrator only".to_string() } else { cast.join(", ") },
-    );
-
-    let state = Arc::new(AppState::build(profile).await?);
+    let state = Arc::new(AppState::build().await?);
+    println!("🚀 Video Studio v{} | profile: {}", env!("CARGO_PKG_VERSION"), state.profile_id);
 
     match oauth::seed_from_env(&state.services.db).await {
         Ok(true) => println!("🔑 YouTube: using YOUTUBE_REFRESH_TOKEN from the environment"),

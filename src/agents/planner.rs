@@ -17,7 +17,7 @@ impl Agent for PlannerAgent {
 
         // Topics of this profile from the last 30 days, to avoid repeats.
         let history_list = state.services.db
-            .get_recent_topics(profile.id, 30, 30)
+            .get_recent_topics(&profile.id, 30, 30)
             .await
             .unwrap_or_default();
 
@@ -102,7 +102,7 @@ impl Agent for PlannerAgent {
 
         let mut brief = Brief::from_llm_json(&resp).map_err(AgentError::Decode)?;
 
-        validate_brief(profile, &mut brief)?;
+        validate_brief(&profile, &mut brief)?;
         println!("🧠 [Planner] Topic will be \"{}\"", brief.topic);
 
         let payload =
@@ -171,21 +171,20 @@ mod tests {
 
     #[test]
     fn validates_and_canonicalizes_cast() {
-        crate::entities::character::init_for_tests();
-        let kids = profile_by_id("kids_edu").unwrap();
+        let kids = crate::entities::profile::fixtures::kids_profile();
 
         let mut ok = ctx("Bin", &["Bin"], &["Nam"]);
-        validate_brief(kids, &mut ok).unwrap();
+        validate_brief(&kids, &mut ok).unwrap();
         assert_eq!(ok.topic, "Why is the sky blue?");
         assert_eq!(ok.main_character, "Quốc Khánh");
         assert_eq!(ok.spotlight_characters, vec!["Quốc Khánh"]);
 
-        assert!(validate_brief(kids, &mut ctx("Nam", &[], &[])).is_err(), "not a spotlight character");
-        assert!(validate_brief(kids, &mut ctx("Bin", &[], &["Ghost"])).is_err(), "unknown name");
+        assert!(validate_brief(&kids, &mut ctx("Nam", &[], &[])).is_err(), "not a spotlight character");
+        assert!(validate_brief(&kids, &mut ctx("Bin", &[], &["Ghost"])).is_err(), "unknown name");
 
-        let explainer = profile_by_id("explainer").unwrap();
+        let explainer = crate::entities::profile::fixtures::whodunit_profile();
         let mut narr = ctx("Someone", &["X"], &["Y"]);
-        validate_brief(explainer, &mut narr).unwrap();
+        validate_brief(&explainer, &mut narr).unwrap();
         assert!(narr.main_character.is_empty() && narr.spotlight_characters.is_empty());
     }
 }
