@@ -4,7 +4,7 @@ use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 use std::collections::HashMap;
 
 use crate::agent;
-use crate::entities::{Category, StudioProfile};
+use crate::entities::{Category, Character, PublishProfile, StudioProfile};
 use crate::models::*;
 
 
@@ -635,41 +635,180 @@ impl DbManager {
 
     /// A profile (enabled or not) with all its characters in `sort_order, id`
     /// order. Does not call `validate`.
-    pub async fn load_profile(&self, _id: &str) -> Result<Option<StudioProfile>, String> {
-        Err("load_profile is not implemented".to_string())
+    pub async fn load_profile(&self, id: &str) -> Result<Option<StudioProfile>, String> {
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            id: String,
+            enabled: bool,
+            name: String,
+            format: String,
+            audience: String,
+            tone: String,
+            topic_brief: String,
+            language: String,
+            visual_style: String,
+            duration_min: i32,
+            duration_max: i32,
+            shot_min: i32,
+            shot_max: i32,
+            content_rules: Vec<String>,
+            publish_description: String,
+            publish_tags: Vec<String>,
+            youtube_category: String,
+            made_for_kids: bool,
+            productions_per_day: i32,
+            youtube_account: String,
+        }
+
+        let row = sqlx::query_as::<_, Row>(
+            r#"
+            SELECT id, enabled, name, format, audience, tone, topic_brief, language,
+                   visual_style, duration_min, duration_max, shot_min, shot_max,
+                   content_rules, publish_description, publish_tags, youtube_category,
+                   made_for_kids, productions_per_day, youtube_account
+            FROM profiles
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        let Some(row) = row else { return Ok(None) };
+
+        let cast = sqlx::query_as::<_, Character>(
+            r#"
+            SELECT enabled, spotlight, sort_order, name, nickname, voice_id, birth_year,
+                   role, family_role, story_function, profession, topic_domain,
+                   catchphrase, speaking_style, visual_template, strengths, weaknesses,
+                   core_values, relationship_prompt, personality_prompt
+            FROM characters
+            WHERE profile_id = $1
+            ORDER BY sort_order, id
+            "#,
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let pid = row.id.clone();
+        let bad = |what: &str, v: i32| format!("profile {}: {} {} is out of range", pid, what, v);
+        let d0 = u16::try_from(row.duration_min).map_err(|_| bad("duration_min", row.duration_min))?;
+        let d1 = u16::try_from(row.duration_max).map_err(|_| bad("duration_max", row.duration_max))?;
+        let s0 = u8::try_from(row.shot_min).map_err(|_| bad("shot_min", row.shot_min))?;
+        let s1 = u8::try_from(row.shot_max).map_err(|_| bad("shot_max", row.shot_max))?;
+        let per_day = u32::try_from(row.productions_per_day).map_err(|_| bad("productions_per_day", row.productions_per_day))?;
+
+        Ok(Some(StudioProfile {
+            id: row.id,
+            enabled: row.enabled,
+            name: row.name,
+            format: row.format,
+            audience: row.audience,
+            tone: row.tone,
+            topic_brief: row.topic_brief,
+            language: row.language,
+            visual_style: row.visual_style,
+            duration_secs: (d0, d1),
+            shot_count: (s0, s1),
+            productions_per_day: per_day,
+            content_rules: row.content_rules,
+            publish: PublishProfile {
+                description: row.publish_description,
+                tags: row.publish_tags,
+                youtube_category: row.youtube_category,
+                made_for_kids: row.made_for_kids,
+                youtube_account: row.youtube_account,
+            },
+            cast,
+        }))
     }
 
     pub async fn list_profile_ids(&self) -> Result<Vec<String>, sqlx::Error> {
-        Ok(vec![])
+        sqlx::query_scalar("SELECT id FROM profiles ORDER BY id")
+            .fetch_all(&self.pool)
+            .await
     }
 
     /// One category, enabled or not.
-    pub async fn load_category(&self, _id: &str) -> Result<Option<Category>, sqlx::Error> {
-        Ok(None)
+    pub async fn load_category(&self, id: &str) -> Result<Option<Category>, sqlx::Error> {
+        sqlx::query_as::<_, Category>(
+            r#"
+            SELECT id, profile_id, enabled, sort_order, name, description, structure, example_topics
+            FROM categories
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
     }
 
-    pub async fn list_enabled_categories(&self, _profile_id: &str) -> Result<Vec<Category>, sqlx::Error> {
-        Ok(vec![])
+    pub async fn list_enabled_categories(&self, profile_id: &str) -> Result<Vec<Category>, sqlx::Error> {
+        sqlx::query_as::<_, Category>(
+            r#"
+            SELECT id, profile_id, enabled, sort_order, name, description, structure, example_topics
+            FROM categories
+            WHERE profile_id = $1 AND enabled
+            ORDER BY sort_order, id
+            "#,
+        )
+        .bind(profile_id)
+        .fetch_all(&self.pool)
+        .await
     }
 
     /// When each category of the profile was last used by a production that did not fail.
-    pub async fn category_last_used(&self, _profile_id: &str) -> Result<HashMap<String, i64>, sqlx::Error> {
-        Ok(HashMap::new())
+    pub async fn category_last_used(&self, profile_id: &str) -> Result<HashMap<String, i64>, sqlx::Error> {
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            r#"
+            SELECT category_id, MAX(created_at)
+            FROM productions
+            WHERE profile = $1 AND category_id IS NOT NULL AND status <> $2
+            GROUP BY category_id
+            "#,
+        )
+        .bind(profile_id)
+        .bind(ProductionStatus::Failed.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().collect())
     }
 
     /// Store the category of a production. The first assignment wins: later
     /// calls return the stored value unchanged. `None` = no such production.
     pub async fn assign_production_category(
         &self,
-        _production_id: &str,
+        production_id: &str,
         category_id: &str,
     ) -> Result<Option<String>, sqlx::Error> {
-        Ok(Some(category_id.to_string()))
+        let exists: Option<Option<String>> = sqlx::query_scalar("SELECT category_id FROM productions WHERE id = $1")
+            .bind(production_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        match exists {
+            None => Ok(None),
+            Some(Some(stored)) => Ok(Some(stored)),
+            Some(None) => {
+                sqlx::query("UPDATE productions SET category_id = $1, updated_at = $2 WHERE id = $3")
+                    .bind(category_id)
+                    .bind(chrono::Utc::now().timestamp())
+                    .bind(production_id)
+                    .execute(&self.pool)
+                    .await?;
+                Ok(Some(category_id.to_string()))
+            }
+        }
     }
 
     /// Category of a production (`None` when unset or the production is missing).
-    pub async fn get_production_category(&self, _production_id: &str) -> Result<Option<String>, sqlx::Error> {
-        Ok(None)
+    pub async fn get_production_category(&self, production_id: &str) -> Result<Option<String>, sqlx::Error> {
+        let stored: Option<Option<String>> = sqlx::query_scalar("SELECT category_id FROM productions WHERE id = $1")
+            .bind(production_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(stored.flatten())
     }
 
     pub async fn agent_is_busy(

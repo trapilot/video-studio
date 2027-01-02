@@ -36,6 +36,7 @@ pub struct Production {
     pub id: String,
     pub task: String,
     pub topic: Option<String>,
+    pub category_id: Option<String>,
     pub status: ProductionStatus,
     pub created_at: i64,
     pub updated_at: i64,
