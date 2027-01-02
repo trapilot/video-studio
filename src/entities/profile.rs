@@ -41,6 +41,11 @@ pub struct StudioProfile {
     pub shot_count: (u8, u8),
     /// Videos per day for this profile.
     pub productions_per_day: u32,
+    /// Characters the profile needs (0 = narrator only). When it has none, the
+    /// Producer has the LLM design this many once.
+    pub cast_size: u8,
+    /// What kind of cast to design.
+    pub cast_brief: String,
     /// Extra rules appended to the Writer prompt (safety, brand, cultural constraints).
     pub content_rules: Vec<String>,
     pub publish: PublishProfile,
@@ -156,6 +161,8 @@ pub mod fixtures {
             duration_secs: (45, 75),
             shot_count: (8, 15),
             productions_per_day: 3,
+            cast_size: 4,
+            cast_brief: "A small, warm family: one curious child of about 6 who is the main character, the child's best friend of the same age, and the child's mother and father. Everyone is kind; the child makes small mistakes and learns from them.".into(),
             content_rules: vec![
                 "Every shot must contain dialogue from the characters.".into(),
                 "Content and visual prompts must be kid-friendly.".into(),
@@ -198,6 +205,8 @@ pub mod fixtures {
             duration_secs: (45, 75),
             shot_count: (8, 14),
             productions_per_day: 3,
+            cast_size: 0,
+            cast_brief: String::new(),
             content_rules: vec![
                 "The narrator is a detective who speaks to the viewer and quotes what each suspect says.".into(),
                 "Cases are small and harmless: a missing item, a broken object, a spoiled surprise, a prank. No murder, blood, weapons or injuries.".into(),

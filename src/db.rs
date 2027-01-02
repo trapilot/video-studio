@@ -713,6 +713,8 @@ impl DbManager {
             duration_secs: (d0, d1),
             shot_count: (s0, s1),
             productions_per_day: per_day,
+            cast_size: 0,
+            cast_brief: String::new(),
             content_rules: row.content_rules,
             publish: PublishProfile {
                 description: row.publish_description,
@@ -839,6 +841,16 @@ impl DbManager {
             .fetch_all(&self.pool)
             .await?;
         Ok(rows.into_iter().collect())
+    }
+
+    pub async fn count_characters(&self, _profile_id: &str) -> Result<i64, sqlx::Error> {
+        Ok(0)
+    }
+
+    /// Store a designed cast when the profile has no character row at all.
+    /// Returns whether this call stored it.
+    pub async fn insert_cast_if_empty(&self, _profile_id: &str, _cast: &[Character]) -> Result<bool, sqlx::Error> {
+        Ok(false)
     }
 
     pub async fn agent_is_busy(
@@ -1350,16 +1362,13 @@ mod tests {
         assert_eq!(whodunit.shot_count, (8, 14));
         assert!(life.content_rules.contains(&"No Chinese elements.".to_string()));
 
-        for kids in [&life, &english] {
-            assert_eq!(kids.cast.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Quốc Khánh", "Hoàng Yến", "Nam", "Diễm Sương"]);
-            assert_eq!(kids.cast.iter().map(|c| c.nickname.as_str()).collect::<Vec<_>>(), ["Bin", "Hoàng Yến", "Nam", "Suong"]);
-            assert_eq!(kids.cast.iter().map(|c| c.spotlight).collect::<Vec<_>>(), [true, false, false, false]);
-            assert!(!kids.cast[0].visual_anchor().contains("{age}"));
-            assert_eq!(kids.cast[0].voice(), None);
+        for profile in [&life, &english, &whodunit, &saga] {
+            assert!(profile.cast.is_empty(), "{} has no seeded character", profile.id);
         }
-        let fields = |p: &StudioProfile| p.cast.iter().map(|c| format!("{:?}", c)).collect::<Vec<_>>();
-        assert_eq!(fields(&life), fields(&english), "same family, field by field");
-        assert!(whodunit.cast.is_empty() && saga.cast.is_empty());
+        assert_eq!([life.cast_size, english.cast_size, whodunit.cast_size, saga.cast_size], [4, 3, 0, 0]);
+        assert!(life.cast_brief.starts_with("A small, warm family"));
+        assert!(english.cast_brief.starts_with("A cheerful child of about 6"));
+        assert!(whodunit.cast_brief.is_empty() && saga.cast_brief.is_empty());
 
         let counts = |profile: &'static str| async move { db.list_enabled_categories(profile).await.unwrap() };
         let life_categories = counts("kids_life_skills").await;
@@ -1387,7 +1396,7 @@ mod tests {
         let test = TestDb::new().await;
         let db = &test.db;
         let before = (count(db, "profiles").await, count(db, "categories").await, count(db, "characters").await);
-        assert_eq!(before, (4, 21, 8));
+        assert_eq!(before, (4, 21, 0));
 
         let seed = MIGRATOR.iter().find(|m| m.version == 4).expect("migration 0004");
         sqlx::raw_sql(AssertSqlSafe(seed.sql.as_str().to_string())).execute(&db.pool).await.unwrap();
@@ -1488,6 +1497,44 @@ mod tests {
         let last = db.last_production_at_by_profile().await.unwrap();
         assert_eq!(last, HashMap::from([("kids_life_skills".to_string(), now), ("whodunit".to_string(), yesterday)]));
 
+        test.drop_schema().await;
+    }
+    fn designed_cast(names: &[&str]) -> Vec<Character> {
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| Character {
+                sort_order: i as i32 + 1,
+                spotlight: i == 0,
+                birth_year: Some(2021),
+                visual_template: format!("{name}, age {{age}}"),
+                ..crate::entities::character::minimal(name, i == 0)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_insert_cast_if_empty_once() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+        assert_eq!(db.count_characters("kids_life_skills").await.unwrap(), 0);
+
+        assert!(db.insert_cast_if_empty("kids_life_skills", &designed_cast(&["Mia", "Lan", "Ben"])).await.unwrap());
+        assert_eq!(db.count_characters("kids_life_skills").await.unwrap(), 3);
+        let profile = db.load_profile("kids_life_skills").await.unwrap().unwrap();
+        assert_eq!(profile.cast.iter().map(|c| (c.name.as_str(), c.sort_order, c.spotlight)).collect::<Vec<_>>(),
+            [("Mia", 1, true), ("Lan", 2, false), ("Ben", 3, false)]);
+        assert_eq!(profile.cast[0].birth_year, Some(2021));
+        assert_eq!(profile.cast[1].visual_template, "Lan, age {age}");
+
+        // A second cast changes nothing, even when the stored characters are disabled.
+        sqlx::query("UPDATE characters SET enabled = FALSE").execute(&db.pool).await.unwrap();
+        assert!(!db.insert_cast_if_empty("kids_life_skills", &designed_cast(&["Tom", "Uyen"])).await.unwrap());
+        assert_eq!(db.count_characters("kids_life_skills").await.unwrap(), 3);
+
+        // Other profiles are independent.
+        assert!(db.insert_cast_if_empty("kids_english", &designed_cast(&["Tom"])).await.unwrap());
         test.drop_schema().await;
     }
 }
