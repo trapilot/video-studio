@@ -171,7 +171,17 @@ impl Brief {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Storyboard {
     pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub hashtags: Vec<String>,
     pub shots: Vec<Shot>,
+}
+
+/// Hashtags for publishing: no `#`, only letters, digits and `_`, no
+/// case-insensitive duplicates, at most 5. Stored without `#`.
+pub fn normalize_hashtags(tags: &[String]) -> Vec<String> {
+    tags.to_vec()
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -425,6 +435,31 @@ mod tests {
         assert_eq!(brief.main_character, "Quốc Khánh");
         assert_eq!(brief.spotlight_characters, vec!["Quốc Khánh"]);
         assert_eq!(brief.supporting_characters, vec!["Nam"]);
+    }
+
+    #[test]
+    fn hashtags_are_clean_unique_and_limited() {
+        let raw: Vec<String> = ["#Science", "science", "a b", "", "x", "y", "z", "w"].map(String::from).to_vec();
+        assert_eq!(normalize_hashtags(&raw), vec!["Science", "ab", "x", "y", "z"]);
+    }
+
+    #[test]
+    fn queued_payloads_still_decode() {
+        let board: Storyboard = serde_json::from_str(
+            r#"{"title":"Stars","shots":[{"shot_id":1,"visual_prompt":"b","motion":"none","transition":"fade","dialogues":[{"character":"Bin","text":"Hi"}]}]}"#,
+        ).unwrap();
+        assert!(board.description.is_empty() && board.hashtags.is_empty());
+
+        let brief: Brief = serde_json::from_str(
+            r#"{"topic":"Why stars twinkle","main_character":"Quốc Khánh","spotlight_characters":["Quốc Khánh"],"supporting_characters":["Nam"]}"#,
+        ).unwrap();
+        assert_eq!(brief.topic, "Why stars twinkle");
+        assert_eq!(brief.supporting_characters, vec!["Nam"]);
+        assert!(brief.angle.is_empty() && brief.key_points.is_empty());
+
+        // An old Planner job carries plain text; the order type must not be needed to decode it.
+        let order: ProductionOrder = serde_json::from_str("{}").unwrap();
+        assert_eq!(order.category_id, None);
     }
 
     #[test]

@@ -238,3 +238,118 @@ impl Agent for WriterAgent {
         Ok(())
     }
 }
+
+/// The Writer's system and user prompt. Structure lives here; the content
+/// (audience, tone, style, rules, story structure, characters) comes from the
+/// database.
+pub fn build_prompt(_profile: &StudioProfile, _category: Option<&Category>, _brief: &Brief) -> (String, String) {
+    (String::new(), String::new())
+}
+
+/// Tidy the Writer's answer (after `Storyboard::from_llm_json`): title,
+/// description, hashtags and canonical character names.
+pub fn finalize_storyboard(_profile: &StudioProfile, _brief: &Brief, _board: &mut Storyboard) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entities::category::category;
+    use crate::entities::profile::fixtures::{kids_profile, whodunit_profile};
+
+    fn kids_brief() -> Brief {
+        Brief {
+            topic: "Why is the sky blue?".into(),
+            angle: "Sunlight hides a rainbow".into(),
+            key_points: vec!["Sunlight holds every color".into(), "Blue scatters the most".into()],
+            main_character: "Quốc Khánh".into(),
+            spotlight_characters: vec![],
+            supporting_characters: vec!["Nam".into()],
+        }
+    }
+
+    #[test]
+    fn writer_prompt_has_structure_budget_cast_and_key_points() {
+        let kids = kids_profile();
+        let mut cat = category("life_healthy_habits", 1);
+        cat.structure = "Shot 1: ask. Payoff: answer.".into();
+        let (system, prompt) = build_prompt(&kids, Some(&cat), &kids_brief());
+
+        assert!(system.contains("STORY STRUCTURE:\nShot 1: ask. Payoff: answer."));
+        assert!(system.contains("CHARACTERS IN THIS STORY:\n- Quốc Khánh"));
+        assert!(system.contains(&kids.cast[0].describe()));
+        assert!(system.contains(&kids.cast[2].describe()), "Nam is in the brief");
+        assert!(!system.contains("Diễm Sương"), "not in the brief");
+        for m in Motion::ALL {
+            assert!(system.contains(&format!("- {}", m)), "motion {m}");
+        }
+        assert!(system.contains("Total length 45-75 seconds: 90-187 spoken words in total."));
+        assert!(system.contains("10. Never describe how a character looks (face, hair, clothes) in visual_prompt; each character's appearance is added automatically."));
+        assert!(!system.contains("repeat that look word for word"));
+        for rule in &kids.content_rules {
+            assert!(system.contains(rule.as_str()), "rule {rule}");
+        }
+
+        assert!(prompt.contains("ANGLE: Sunlight hides a rainbow"));
+        assert!(prompt.contains("KEY POINTS:\n1. Sunlight holds every color\n2. Blue scatters the most"));
+        assert!(prompt.contains("MAIN CHARACTER: Quốc Khánh"));
+        assert!(prompt.contains("SPOTLIGHT CHARACTERS: none"));
+        assert!(prompt.contains("SUPPORTING CHARACTERS: Nam"));
+    }
+
+    #[test]
+    fn writer_prompt_narrator_only_defaults() {
+        let narrator_only = whodunit_profile();
+        let brief = Brief { topic: "Why does ice float?".into(), ..Brief::default() };
+        let (system, prompt) = build_prompt(&narrator_only, None, &brief);
+
+        assert!(system.contains("Shot 1 is a hook. One idea per shot. A clear payoff. The last shot is a short recap."));
+        assert!(system.contains("VOICE:\nThere is no cast."));
+        assert!(system.contains("Narration only"));
+        assert!(system.contains("10. Give every person a short fixed look (age, build, hair, clothes) and repeat that look word for word in every visual_prompt where the person appears."));
+        assert!(!system.contains("each character's appearance is added automatically"));
+        assert!(!system.contains("CHARACTERS IN THIS STORY"));
+        assert!(!prompt.contains("ANGLE:"));
+        assert!(!prompt.contains("KEY POINTS:"));
+        assert!(!prompt.contains("MAIN CHARACTER"));
+        assert!(prompt.starts_with("TOPIC: Why does ice float?"));
+    }
+
+    fn board(speakers: &[&str], actor: &str) -> Storyboard {
+        let dialogues = speakers
+            .iter()
+            .map(|s| format!(r#"{{"character":"{}","text":"Hi"}}"#, s))
+            .collect::<Vec<_>>()
+            .join(",");
+        let json = format!(
+            r##"{{"title":"  ","description":"  Learn why.  ","hashtags":["#Science","science","a b","","x","y","z","w"],
+                "shots":[{{"shot_id":1,"visual_prompt":"v","actors":[{{"character":"{}"}}],"dialogues":[{}]}}]}}"##,
+            actor, dialogues
+        );
+        Storyboard::from_llm_json(&json).unwrap()
+    }
+
+    #[test]
+    fn finalize_storyboard_canonicalizes_names_title_and_hashtags() {
+        let brief = Brief { topic: "Why is the sky blue?".into(), ..Brief::default() };
+
+        let kids = kids_profile();
+        let mut b = board(&["Bin", "narrator", "Ghost"], "Suong");
+        finalize_storyboard(&kids, &brief, &mut b);
+        let speakers: Vec<_> = b.shots[0].dialogues.iter().map(|d| d.character.as_str()).collect();
+        assert_eq!(speakers, vec!["Quốc Khánh", "Narrator", "Ghost"]);
+        assert_eq!(b.shots[0].actors[0].character, "Diễm Sương");
+        assert_eq!(b.title, "Why is the sky blue?");
+        assert_eq!(b.description, "Learn why.");
+        assert_eq!(b.hashtags, vec!["Science", "ab", "x", "y", "z"]);
+
+        let mut long = board(&["Bin"], "Bin");
+        long.title = "é".repeat(150);
+        finalize_storyboard(&kids, &brief, &mut long);
+        assert_eq!(long.title.chars().count(), 100);
+
+        let narrator_only = whodunit_profile();
+        let mut n = board(&["Bin", "Ghost"], "Bin");
+        finalize_storyboard(&narrator_only, &brief, &mut n);
+        assert!(n.shots[0].dialogues.iter().all(|d| d.character == "Narrator"));
+    }
+}
