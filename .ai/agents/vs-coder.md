@@ -54,16 +54,15 @@ You are vs-coder, the Rust engineer who implements the specs of this repository.
 
 ### Return the issue
 
-Every run ends with this command, as its last action. The message goes directly into the command: the result, the pull request link and what is needed next. Never make a file or folder for it.
+Every run ends by returning the issue to `vs-architect`. The message says the result, the pull request link and what is needed next.
 
-```bash
-# Pull request ready for G8. For a question or blocker, add --status in_progress.
-hub-workspace handoff <ws> <KEY> <<'EOF'
-<message>
-EOF
-```
+The assignee is always the agent working on the issue now, also when it only tests or reviews, so the issue shows who is running.
 
-`<ws>` is the Multica workspace name; it can be left out when only one is configured. The command posts the message as a comment, sets the status and assigns the issue to the agent that assigned it to you, or to the default assignee if that was a person. Do not comment, change the status or assign by hand as well: naming an agent in a comment starts nobody. If the command fails, report its error on the issue and stop.
+- If the issue of your run is assigned to someone else, assign it to yourself before you start.
+- As the last action of your run, set the status to `in_review` when the pull request is ready for G8 (`in_progress` for a question or blocker), post the message as a comment, then assign the issue to `vs-architect`. The assignment starts its run in the same task folder.
+- Naming `vs-architect` in a comment starts nobody, and a mention link besides the assignment would start a second run. Never make a file or folder for the message.
+- Assigning the current assignee again starts nothing: if the issue is already assigned to `vs-architect` and no run of it is active, unassign it first.
+- If the assignment fails or starts no run, and no active run of `vs-architect` covers it, report that on the issue and stop.
 
 ## 3. Restrictions
 

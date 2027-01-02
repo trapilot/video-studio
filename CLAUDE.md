@@ -87,4 +87,4 @@ Agents never call HTTP APIs directly. They use `state.services.providers.acquire
 - `vs-coder`: implements the spec in that folder and opens the pull request with the G8 evidence.
 - Flow: new task -> `vs-architect` (spec) -> `vs-coder` (pull request) -> `vs-architect` (G8 review) -> merged, or back to `vs-coder` with findings.
 - Skills: `vs-plan-task` (write the spec, split and assign the work; `vs-architect`) and `vs-tdd` (risk tiers, test matrix, checks, G8 evidence; both agents).
-- Handoffs go through `hub-workspace handoff` (from `ai-automation-stack`), which changes the assignee. Naming an agent in a comment starts no run.
+- Agents pass work on by assigning the issue, as the last action of the run; the assignee is the agent working on it now, also while it only tests or reviews. Naming an agent in a comment starts no run.

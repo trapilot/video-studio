@@ -132,5 +132,4 @@ Plus a YAML parse of every metadata block and the cross-check of skill names. No
 ## Revision: handoff by assignment
 
 - Problem: `vs-coder` finished and named `vs-architect` in a comment, but no run started. In Multica a name in a comment is plain text; a run starts from a `mention://agent/<id>` link or from a change of assignee.
-- Change: both agents hand over with the command `hub-workspace handoff` of the `ai-automation-stack` repository (PRD there: `docs/prd/2027-01-02-workspace-handoff.md`). Without `--to` it returns the issue to the agent that assigned it, or to the default assignee if that was a person; `--to <agent>` hands out work.
-- The command must be deployed on the host before these agents are imported.
+- Change: both agents set the status, post the message and then assign the issue, as the last action of the run (PRD in `ai-automation-stack`: `docs/prd/2027-01-02-native-assignment.md`). The agent files name no `multica` command. The assignee is the agent working on the issue now, also while it only tests or reviews. The full rule is in both agent files.
