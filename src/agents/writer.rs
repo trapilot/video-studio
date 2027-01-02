@@ -3,6 +3,7 @@ use async_trait::async_trait;
 
 use crate::AppState;
 use crate::agent::*;
+use crate::helper;
 use crate::models::*;
 use crate::entities::*;
 
@@ -13,217 +14,23 @@ pub struct WriterAgent;
 impl Agent for WriterAgent {
     async fn run(&self, state: &Arc<AppState>, job: &Job) -> Result<(), AgentError> {
         println!("✍️  [Writer] Generating artifact...");
-        
-        let profile = job_profile(state, job).await?;
 
         let brief: Brief =
             serde_json::from_str(&job.payload)
             .map_err(|e| AgentError::Decode(e.to_string()))?;
 
-        // Cast block: everything the character files say about the chosen characters.
-        let (cast_block, cast_rules) = if profile.has_cast() {
-            let mut names = vec![brief.main_character.clone()];
-            names.extend(brief.spotlight_characters.iter().cloned());
-            names.extend(brief.supporting_characters.iter().cloned());
+        let profile = job_profile(state, job).await?;
+        let category = job_category(state, job).await?;
 
-            let chosen = profile.enabled_cast()
-                .filter(|c| names.iter().any(|n| c.answers_to(n)))
-                .map(|c| c.describe())
-                .collect::<Vec<_>>()
-                .join("\n");
-
-            (
-                format!("CHARACTERS IN THIS STORY:\n{}", chosen),
-                vec![
-                    "Only the characters listed above may appear or speak. Use their exact names.".to_string(),
-                    "The main character must drive the story.".to_string(),
-                    "Keep each character's appearance consistent with their Appearance in every shot.".to_string(),
-                ],
-            )
-        } else {
-            (
-                format!(
-                    "VOICE:\nThere is no cast. Every dialogue must use \"character\": \"{}\", speaking directly to the viewer. \"actors\" may be empty.",
-                    NARRATOR
-                ),
-                vec!["Narration only; no on-screen dialogue between characters.".to_string()],
-            )
-        };
-
-        let all_motions = Motion::ALL
-            .iter()
-            .map(|m| format!("- {}", m))
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        let all_transitions = Transition::ALL
-            .iter()
-            .map(|m| format!("- {}", m))
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        let all_positions = Position::ALL
-            .iter()
-            .map(|m| format!("- {}", m))
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        // Generic rules, then cast rules, then the profile's own rules.
-        let rules = [
-            format!("Entire content must be in {}.", profile.language),
-            format!("Total video length: {}-{} seconds.", profile.duration_secs.0, profile.duration_secs.1),
-            format!("The storyboard must have {}-{} shots.", profile.shot_count.0, profile.shot_count.1),
-            "Each shot should represent only ONE visual idea.".to_string(),
-            "Each shot should contain approximately 1-2 spoken sentences, spoken in roughly 3-5 seconds.".to_string(),
-            "If a narration is too long, split it into multiple shots.".to_string(),
-            "Every shot must have at least one dialogue.".to_string(),
-            "Every shot must have a detailed visual_prompt describing one still image suitable for image generation.".to_string(),
-            "Keep the main subject centered: images are cropped to a vertical 9:16 frame.".to_string(),
-            "Never put written text, captions or logos in a visual_prompt.".to_string(),
-            "Describe what each actor is doing and feeling.".to_string(),
-            "Camera movement should be simple and realistic.".to_string(),
-            "Never invent new motion, transition or position names.".to_string(),
-        ]
-            .into_iter()
-            .chain(cast_rules)
-            .chain(profile.content_rules.iter().map(|r| r.to_string()))
-            .enumerate()
-            .map(|(i, r)| format!("{}. {}", i + 1, r))
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        let system = format!(r#"
-            You are an expert film storyboard artist and AI video director for "{}", producing {}.
-
-            AUDIENCE: {}
-            TONE: {}
-            VISUAL STYLE: {}
-
-            Your task is to turn the topic into a sequence of SHORT VIDEO SHOTS suitable for TikTok, Reels, and YouTube Shorts.
-
-            {}
-
-            MOTION MUST BE ONE OF:
-            {}
-
-            TRANSITION MUST BE ONE OF:
-            {}
-
-            ACTOR POSITION MUST BE ONE OF:
-            {}
-
-            Motion guidelines:
-            - Dialogue scene -> zoomin
-            - Walking scene -> panleft or panright
-            - Landscape scene -> kenburns
-            - Emotional moment -> zoomin
-            - Ending scene -> zoomout
-
-            Transition guidelines:
-            - Same location -> fade
-            - New location -> slideleft
-            - Time skip -> fadeblack
-            - Important reveal -> circleopen
-
-            Rules:
-            {}
-
-            Return STRICT JSON ONLY:
-            {{
-                "title": "...",
-                "shots": [
-                    {{
-                        "shot_id": 1,
-                        "transition": "...",
-                        "motion": "...",
-                        "environment":
-                            {{
-                                "location": "...",
-                                "time_of_day": "...",
-                                "weather": "..."
-                            }},
-                        "camera":
-                            {{
-                                "shot_type": "close_up | medium | wide",
-                                "angle": "front | low | high | side",
-                                "movement": "static | zoom_in | zoom_out | pan_left | pan_right"
-                            }},
-                        "visual_prompt": "...",
-                        "actors": [
-                            {{
-                                "character": "...",
-                                "position": "...",
-                                "action": "...",
-                                "emotion": "..."
-                            }}
-                        ],
-                        "dialogues": [
-                            {{
-                                "character": "...",
-                                "text": "..."
-                            }}
-                        ]
-                    }}
-                ]
-            }}
-            "#,
-            profile.name,
-            profile.format,
-            profile.audience,
-            profile.tone,
-            profile.visual_style,
-            cast_block,
-            all_motions,
-            all_transitions,
-            all_positions,
-            rules,
-        );
-
-        let prompt = if profile.has_cast() {
-            format!(r#"
-            TOPIC: {}
-
-            MAIN CHARACTER: {}
-            SPOTLIGHT CHARACTERS: {}
-            SUPPORTING CHARACTERS: {}
-
-            Create:
-                - complete story
-                - shot breakdown
-                - visual prompts
-                - actors MUST NOT be empty
-                - dialogues MUST NOT be empty
-
-            Return JSON only.
-            "#,
-                brief.topic,
-                brief.main_character,
-                brief.spotlight_characters.join(", "),
-                brief.supporting_characters.join(", "),
-            )
-        } else {
-            format!(r#"
-            TOPIC: {}
-
-            Create:
-                - complete narration
-                - shot breakdown
-                - visual prompts
-                - dialogues MUST NOT be empty (speaker "{}")
-
-            Return JSON only.
-            "#,
-                brief.topic,
-                NARRATOR,
-            )
-        };
+        let (system, prompt) = build_prompt(&profile, category.as_ref(), &brief);
 
         let resp = super::llm::generate_json(state, &system, &prompt, Some(0.7))
             .await
             .map_err(AgentError::Execute)?;
 
-        let storyboard = Storyboard::from_llm_json(&resp)
+        let mut storyboard = Storyboard::from_llm_json(&resp)
             .map_err(AgentError::Decode)?;
+        finalize_storyboard(&profile, &brief, &mut storyboard);
         println!("✍️  [Writer] \"{}\": {} shots", storyboard.title, storyboard.shots.len());
 
         let payload =
@@ -239,16 +46,197 @@ impl Agent for WriterAgent {
     }
 }
 
+/// Spoken-word budget of a video: about 2 to 2.5 words per second.
+fn word_budget(profile: &StudioProfile) -> (u32, u32) {
+    (
+        u32::from(profile.duration_secs.0) * 2,
+        u32::from(profile.duration_secs.1) * 5 / 2,
+    )
+}
+
+fn bullet_list<T: std::fmt::Display>(items: &[T]) -> String {
+    items.iter().map(|i| format!("- {}", i)).collect::<Vec<_>>().join("\n")
+}
+
 /// The Writer's system and user prompt. Structure lives here; the content
 /// (audience, tone, style, rules, story structure, characters) comes from the
 /// database.
-pub fn build_prompt(_profile: &StudioProfile, _category: Option<&Category>, _brief: &Brief) -> (String, String) {
-    (String::new(), String::new())
+pub fn build_prompt(profile: &StudioProfile, category: Option<&Category>, brief: &Brief) -> (String, String) {
+    let cast = profile.has_cast();
+    let (words_min, words_max) = word_budget(profile);
+
+    let structure = category
+        .map(|c| c.structure.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Shot 1 is a hook. One idea per shot. A clear payoff. The last shot is a short recap.");
+
+    let cast_block = if cast {
+        let mut names = vec![brief.main_character.clone()];
+        names.extend(brief.spotlight_characters.iter().cloned());
+        names.extend(brief.supporting_characters.iter().cloned());
+
+        let chosen = profile.enabled_cast()
+            .filter(|c| names.iter().any(|n| c.answers_to(n)))
+            .map(|c| c.describe())
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("CHARACTERS IN THIS STORY:\n{}", chosen)
+    } else {
+        format!(
+            "VOICE:\nThere is no cast. Every dialogue uses \"character\": \"{}\" and speaks to the viewer. \"actors\" may be empty.",
+            NARRATOR
+        )
+    };
+
+    let mut rules = vec![
+        format!("Write every title, description, hashtag and dialogue in {}.", profile.language),
+        format!(
+            "Total length {}-{} seconds: {}-{} spoken words in total.",
+            profile.duration_secs.0, profile.duration_secs.1, words_min, words_max
+        ),
+        format!("Use {}-{} shots. Each shot is one still image showing one idea.", profile.shot_count.0, profile.shot_count.1),
+        "Shot 1 is the hook: it asks the question or shows the surprise in its first line.".to_string(),
+        "The last shot gives the payoff or a short recap.".to_string(),
+        "Cover every KEY POINT, in order.".to_string(),
+        "Each shot has 1 or 2 dialogue lines of at most 20 words each.".to_string(),
+        "Every shot has at least one dialogue.".to_string(),
+        "visual_prompt describes one still image: subject, action, setting and composition, in one or two sentences.".to_string(),
+        if cast {
+            "Never describe how a character looks (face, hair, clothes) in visual_prompt; each character's appearance is added automatically.".to_string()
+        } else {
+            "Give every person a short fixed look (age, build, hair, clothes) and repeat that look word for word in every visual_prompt where the person appears.".to_string()
+        },
+        "Keep the main subject in the center: the image is cropped to a vertical 9:16 frame.".to_string(),
+        "Never put written words, signs, captions or logos in a visual_prompt.".to_string(),
+        "Use only the motion, transition and position names listed above.".to_string(),
+        "title: at most 60 characters, no hashtags, no emoji.".to_string(),
+        "description: one or two sentences that tell a viewer what they will learn.".to_string(),
+        "hashtags: 3 to 5 single words without spaces or #.".to_string(),
+    ];
+    if cast {
+        rules.extend([
+            "Only the characters listed above appear or speak, with their exact names.".to_string(),
+            "The main character drives the story and speaks in the first shot.".to_string(),
+            "Each character speaks in their own speaking style.".to_string(),
+        ]);
+    } else {
+        rules.push("Narration only: no dialogue between characters.".to_string());
+    }
+    rules.extend(profile.content_rules.iter().cloned());
+    let rules = rules
+        .iter()
+        .enumerate()
+        .map(|(i, r)| format!("{}. {}", i + 1, r))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let system = format!(
+        "You are the scriptwriter and storyboard director of \"{name}\". You write {format} as a vertical 9:16 short video for YouTube Shorts, TikTok and Reels.\n\
+         \n\
+         AUDIENCE: {audience}\n\
+         TONE: {tone}\n\
+         VISUAL STYLE: {style}\n\
+         LANGUAGE: {language}\n\
+         \n\
+         STORY STRUCTURE:\n\
+         {structure}\n\
+         \n\
+         {cast_block}\n\
+         \n\
+         MOTION MUST BE ONE OF:\n\
+         {motions}\n\
+         \n\
+         TRANSITION MUST BE ONE OF:\n\
+         {transitions}\n\
+         \n\
+         ACTOR POSITION MUST BE ONE OF:\n\
+         {positions}\n\
+         \n\
+         Motion guidelines:\n\
+         - Dialogue or emotional moment -> zoomin\n\
+         - Walking or travelling -> panleft or panright\n\
+         - Landscape or wide setting -> kenburns\n\
+         - Last shot -> zoomout\n\
+         \n\
+         Transition guidelines:\n\
+         - Same place -> fade\n\
+         - New place -> slideleft\n\
+         - Time skip -> fadeblack\n\
+         - Big reveal -> circleopen\n\
+         \n\
+         Rules:\n\
+         {rules}\n\
+         \n\
+         Return JSON only:\n\
+         {{\"title\": \"...\", \"description\": \"...\", \"hashtags\": [\"...\"], \"shots\": [{{\"shot_id\": 1, \"transition\": \"...\", \"motion\": \"...\", \"environment\": {{\"location\": \"...\", \"time_of_day\": \"...\", \"weather\": \"...\"}}, \"camera\": {{\"shot_type\": \"close_up | medium | wide\", \"angle\": \"front | low | high | side\", \"movement\": \"static\"}}, \"visual_prompt\": \"...\", \"actors\": [{{\"character\": \"...\", \"position\": \"...\", \"action\": \"...\", \"emotion\": \"...\"}}], \"dialogues\": [{{\"character\": \"...\", \"text\": \"...\"}}]}}]}}",
+        name = profile.name,
+        format = profile.format,
+        audience = profile.audience,
+        tone = profile.tone,
+        style = profile.visual_style,
+        language = profile.language,
+        structure = structure,
+        cast_block = cast_block,
+        motions = bullet_list(Motion::ALL),
+        transitions = bullet_list(Transition::ALL),
+        positions = bullet_list(Position::ALL),
+        rules = rules,
+    );
+
+    let mut lines = vec![format!("TOPIC: {}", brief.topic)];
+    if !brief.angle.trim().is_empty() {
+        lines.push(format!("ANGLE: {}", brief.angle));
+    }
+    if !brief.key_points.is_empty() {
+        lines.push("KEY POINTS:".to_string());
+        lines.extend(brief.key_points.iter().enumerate().map(|(i, p)| format!("{}. {}", i + 1, p)));
+    }
+    if cast {
+        let list = |names: &[String]| if names.is_empty() { "none".to_string() } else { names.join(", ") };
+        lines.push(format!("MAIN CHARACTER: {}", brief.main_character));
+        lines.push(format!("SPOTLIGHT CHARACTERS: {}", list(&brief.spotlight_characters)));
+        lines.push(format!("SUPPORTING CHARACTERS: {}", list(&brief.supporting_characters)));
+    }
+    lines.push(String::new());
+    lines.push("Write the storyboard. Return JSON only.".to_string());
+
+    (system, lines.join("\n"))
 }
 
 /// Tidy the Writer's answer (after `Storyboard::from_llm_json`): title,
 /// description, hashtags and canonical character names.
-pub fn finalize_storyboard(_profile: &StudioProfile, _brief: &Brief, _board: &mut Storyboard) {}
+pub fn finalize_storyboard(profile: &StudioProfile, brief: &Brief, board: &mut Storyboard) {
+    board.title = board.title.trim().to_string();
+    if board.title.is_empty() {
+        board.title = brief.topic.clone();
+    }
+    board.title = helper::truncate_chars(&board.title, 100);
+    board.description = board.description.trim().to_string();
+    board.hashtags = normalize_hashtags(&board.hashtags);
+
+    let has_cast = profile.has_cast();
+    let canonical = |name: &str| -> Option<String> {
+        if !has_cast {
+            return None;
+        }
+        profile.character(name).map(|c| c.name.clone())
+    };
+
+    for shot in &mut board.shots {
+        for actor in &mut shot.actors {
+            if let Some(full) = canonical(&actor.character) {
+                actor.character = full;
+            }
+        }
+        for dialogue in &mut shot.dialogues {
+            if !has_cast || dialogue.character.trim().eq_ignore_ascii_case(NARRATOR) {
+                dialogue.character = NARRATOR.to_string();
+            } else if let Some(full) = canonical(&dialogue.character) {
+                dialogue.character = full;
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

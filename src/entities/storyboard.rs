@@ -181,7 +181,22 @@ pub struct Storyboard {
 /// Hashtags for publishing: no `#`, only letters, digits and `_`, no
 /// case-insensitive duplicates, at most 5. Stored without `#`.
 pub fn normalize_hashtags(tags: &[String]) -> Vec<String> {
-    tags.to_vec()
+    let mut out: Vec<String> = Vec::new();
+    for tag in tags {
+        let clean: String = tag
+            .trim_start_matches('#')
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        if clean.is_empty() || out.iter().any(|t| t.to_lowercase() == clean.to_lowercase()) {
+            continue;
+        }
+        out.push(clean);
+        if out.len() == 5 {
+            break;
+        }
+    }
+    out
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
