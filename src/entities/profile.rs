@@ -81,7 +81,7 @@ impl StudioProfile {
 
     /// Check the data a database row set can get wrong. Errors start with `profile {id}: `.
     pub fn validate(&self) -> Result<(), String> {
-        Ok(())
+        Err("validation is not implemented".to_string())
     }
 }
 
@@ -178,5 +178,48 @@ pub mod fixtures {
             },
             cast: vec![],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::*;
+    use super::*;
+
+    #[test]
+    fn validate_accepts_fixtures() {
+        kids_profile().validate().unwrap();
+        whodunit_profile().validate().unwrap();
+    }
+
+    #[test]
+    fn validate_rejects_bad_profiles() {
+        type Edit = Box<dyn Fn(&mut StudioProfile)>;
+        let cases: Vec<(&str, Edit)> = vec![
+            ("duplicate name", Box::new(|p| p.cast[2].name = "Hoàng Yến".into())),
+            ("nickname equals another name", Box::new(|p| p.cast[2].nickname = "Bin".into())),
+            ("name Narrator", Box::new(|p| p.cast[2].name = "Narrator".into())),
+            ("nickname Narrator", Box::new(|p| p.cast[2].nickname = "Narrator".into())),
+            ("no spotlight", Box::new(|p| p.cast[0].spotlight = false)),
+            ("disabled clash", Box::new(|p| { p.cast[2].enabled = false; p.cast[2].nickname = "Bin".into() })),
+            ("empty name", Box::new(|p| p.cast[1].name = "  ".into())),
+            ("duration zero", Box::new(|p| p.duration_secs = (0, 10))),
+            ("duration reversed", Box::new(|p| p.duration_secs = (60, 30))),
+            ("shots reversed", Box::new(|p| p.shot_count = (5, 3))),
+            ("bad id", Box::new(|p| p.id = "Kids-Edu".into())),
+        ];
+        for (label, edit) in cases {
+            let mut p = kids_profile();
+            edit(&mut p);
+            let err = p.validate().expect_err(label);
+            assert!(err.starts_with("profile "), "{}: {}", label, err);
+        }
+    }
+
+    #[test]
+    fn nickname_equal_to_own_name_is_allowed() {
+        let p = kids_profile();
+        assert_eq!(p.cast[1].name, p.cast[1].nickname);
+        p.validate().unwrap();
     }
 }

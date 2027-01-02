@@ -128,3 +128,20 @@ pub(crate) fn minimal(name: &str, spotlight: bool) -> Character {
         personality_prompt: String::new(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entities::profile::fixtures;
+
+    #[test]
+    fn minimal_character_is_valid() {
+        let mut profile = fixtures::whodunit_profile();
+        profile.cast = vec![minimal("Mia", true)];
+        assert!(profile.validate().is_ok());
+        let mia = &profile.cast[0];
+        assert!(mia.enabled);
+        assert_eq!(mia.age_label(), "unspecified");
+        assert_eq!(mia.voice(), None);
+    }
+}
