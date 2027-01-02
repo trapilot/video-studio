@@ -574,6 +574,8 @@ mod tests {
         assert_eq!(params["scope"], "https://www.googleapis.com/auth/youtube.upload");
         assert_eq!(params["access_type"], "offline");
         assert_eq!(params["response_type"], "code");
+        // Google must show the account picker, so each login can choose a different channel.
+        assert_eq!(params["prompt"], "select_account consent");
     }
 
     #[test]
