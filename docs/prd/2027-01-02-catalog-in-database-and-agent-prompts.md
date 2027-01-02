@@ -234,6 +234,90 @@ S6 keeps its own Red/Green pair. The R2–R5 changes belong to their groups:
 | R5 | `planner` and `writer` |
 
 
+## Revision 2, R9: no seeded characters; the cast is designed once by the LLM and stored
+
+The user asked (2027-01-02) to remove the old characters and to let the pipeline create and store a fixed cast when a profile needs one (card answer `auto_cast`). R9 overrides R1, R6 and R7 where they conflict.
+
+### R9.1 Seed and schema
+- `0004`: seed **no characters**. Drop FAMILY_CAST.
+- `0003`: add two columns to `profiles`:
+  - `cast_size INTEGER NOT NULL DEFAULT 0 CHECK (cast_size BETWEEN 0 AND 6)`;
+  - `cast_brief TEXT NOT NULL DEFAULT ''`.
+- `StudioProfile` gains `cast_size: u8` and `cast_brief: String`.
+
+| Profile | cast_size | cast_brief |
+|---|---|---|
+| `kids_life_skills` | 4 | `A small, warm family: one curious child of about 6 who is the main character, the child's best friend of the same age, and the child's mother and father. Everyone is kind; the child makes small mistakes and learns from them.` |
+| `kids_english` | 3 | `A cheerful child of about 6 who is learning English and is the main character, an older sibling of about 10 who helps, and a friendly parent who teaches new words.` |
+| `whodunit` | 0 | empty |
+| `cultivation_saga` | 0 | empty |
+
+- The kids profile texts of R1 stay as written. They assume a cast, and the cast exists before the Planner runs.
+
+### R9.2 When the cast is created
+- The Producer creates the cast before it chooses the category, only when `profile.cast_size > 0` **and the profile has no character rows at all** (enabled or not).
+- Disabling characters never triggers a new cast. Deleting every character row of a profile does: the next production designs a fresh cast. Document both in `docs/catalog.md`.
+- Order in `ProducerAgent::run`: `job_profile`, then `ensure_cast`, then the category (§7), then the handoff.
+
+### R9.3 Code
+- `src/agents/casting.rs` (new module, not an agent):
+  - `pub fn build_cast_prompt(profile: &StudioProfile) -> (String, String)`.
+    - The system prompt gives name, format, audience, tone, language, visual_style, `cast_brief` and `cast_size`, then these rules:
+      1. exactly `cast_size` characters;
+      2. exactly one has `"spotlight": true` and is the main character;
+      3. names are short, easy to say, distinct, and never `Narrator`;
+      4. `visual_template` describes face, hair and clothes in the profile's visual style, contains the placeholder `{age}`, and has no written words;
+      5. every text field is in the profile language;
+      6. `relationship_prompt` names the other characters.
+    - JSON shape: `{"characters": [{"name", "nickname", "spotlight", "age", "role", "family_role", "story_function", "profession", "topic_domain", "catchphrase", "speaking_style", "visual_template", "strengths", "weaknesses", "core_values", "relationship_prompt", "personality_prompt"}]}`.
+  - `pub fn cast_from_llm_json(profile: &StudioProfile, text: &str, current_year: i32) -> Result<Vec<Character>, String>`:
+    - lenient: `helper::extract_json`, missing fields take their defaults;
+    - trims every string and drops entries with an empty name;
+    - keeps the first `cast_size` entries, and fewer than `cast_size` is `Err`;
+    - `birth_year = current_year - age` when `age` is a positive integer, else `None`;
+    - `enabled = true`, `sort_order` = 1..n;
+    - if no entry is spotlight, the first one becomes spotlight; if several are, only the first stays;
+    - finally `validate()` on a clone of the profile with this cast, with its error returned (this covers a `Narrator` name and duplicate names or nicknames).
+  - `pub async fn ensure_cast<F, Fut>(db: &DbManager, profile: &StudioProfile, design: F) -> Result<bool, String> where F: FnOnce(String, String) -> Fut, Fut: Future<Output = Result<String, String>>`:
+    - returns `Ok(false)` without calling `design` when `cast_size == 0` or `db.count_characters(profile.id) > 0`;
+    - otherwise calls `design(system, prompt)`, parses the answer and calls `db.insert_cast_if_empty`, returning its result.
+
+    The Producer passes a closure around `llm::generate_json(state, .., Some(0.9))`. Tests pass a fake.
+- `src/db.rs`:
+  - `count_characters(&self, profile_id: &str) -> Result<i64, sqlx::Error>`.
+  - `insert_cast_if_empty(&self, profile_id: &str, cast: &[Character]) -> Result<bool, sqlx::Error>`, one transaction:
+    1. `SELECT id FROM profiles WHERE id = $1 FOR UPDATE` (serializes concurrent callers);
+    2. if any `characters` row of the profile exists, commit and return `false`;
+    3. otherwise insert every character and return `true`.
+- Log lines: `🎬 [Producer] Designing the cast of {id} ({n} characters)...` and `🎬 [Producer] Cast: {names}`.
+- An LLM or parse error is `AgentError::Execute`, so the job retries. A retry after a successful insert finds the cast and skips the call: the paid call happens once per profile.
+
+### R9.4 Tests (added to the matrix; S1 and S2 change)
+
+| ID | Change |
+|---|---|
+| S1 | Every seeded profile has an empty cast. `cast_size`/`cast_brief` as in R9.1. |
+| S2 | Counts `(4, 21, 0)`. |
+| S32 | Unit, `casting.rs`: `cast_prompt_has_brief_size_and_style`. The kids fixture gives a system prompt containing `cast_brief`, `cast_size`, `visual_style`, language and the rules 1-6. |
+| S33 | Unit, `casting.rs`: `cast_from_llm_json_is_lenient_and_valid`. Cases: fenced JSON parses; extra entries are cut to `cast_size`; too few is `Err`; no spotlight makes the first one spotlight; two spotlights keep only the first; `age: 6` with year 2027 gives `birth_year` 2021; a `Narrator` name is `Err`; a duplicate nickname is `Err`; an empty name entry is dropped. |
+| S34 | Integration, `db.rs`: `postgres_insert_cast_if_empty_once`. The first insert returns true and stores n rows in `sort_order`; a second insert of another cast returns false and changes nothing. |
+| S35 | Stress, `db.rs`: `postgres_concurrent_cast_insert_single_winner`. 20 concurrent `insert_cast_if_empty` calls with different casts: exactly one returns true, and exactly one cast of n rows is stored. Its own Red/Green pair (invariant). |
+| S36 | Integration, `casting.rs`: `postgres_ensure_cast_designs_only_when_empty`. A fake `design` counts its calls. For `kids_life_skills`: the first call designs and stores, the second does not call `design`. For `whodunit`: never called. A profile with only disabled characters is not recast. A fake answer that fails to parse is `Err` and nothing is stored. |
+
+- AC1 becomes: the catalog holds 4 profiles (2 enabled), 21 categories, 0 characters.
+- New AC12: a profile with `cast_size > 0` and no characters gets exactly one LLM-designed cast, stored once and reused (S32-S36).
+- Stress run: add S35 (`postgres_concurrent` already matches it).
+- Commit group: `casting`, between `producer` and `planner`.
+
+## Revision 2, R10: G8 round 2 finding, the account picker at every login
+
+In `authorize_url` (`src/oauth.rs`), the consent URL uses `prompt=consent` only. When one Google account is signed in, Google can reuse it without asking, so the second login (for example `youtube_mystery`) can silently authorize the same channel as `youtube`. Mystery videos would then be published on the kids channel.
+
+- Set `prompt` to `select_account consent`, so that Google always shows the account and channel picker.
+- Update `authorize_url_encodes_every_parameter` so it expects `prompt=select_account+consent`, or the `%20` form, whichever `parse_with_params` produces.
+- `docs/catalog.md` and the startup line: say that each account must be a **different** channel. The upload-only scope cannot list channels, so the studio cannot check which channel a login belongs to.
+- Commit group: `youtube-accounts-fix`, with its own Red commit (the updated test) and its Green commit, after the `casting` group.
+
 ## Goal and background
 
 The user asked (translated): "Rewrite all agents, fix their prompts and context. Store in the database each topic / type / category used to create a video. Store the character list in the database too. I don't know video production, so decide the database and the prompts yourself."
