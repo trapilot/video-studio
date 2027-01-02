@@ -88,3 +88,4 @@ Agents never call HTTP APIs directly. They use `state.services.providers.acquire
 - Flow: new task -> `vs-architect` (spec) -> `vs-coder` (pull request) -> `vs-architect` (G8 review) -> merged, or back to `vs-coder` with findings.
 - Skills: `vs-plan-task` (write the spec, split and assign the work; `vs-architect`) and `vs-tdd` (risk tiers, test matrix, checks, G8 evidence; both agents).
 - Agents pass work on by assigning the issue, as the last action of the run; the assignee is the agent working on it now, also while it only tests or reviews. Naming an agent in a comment starts no run.
+- `.ai/workflows` holds the n8n workflows of the workspace, imported by `ai-automation-stack`; see `.ai/workflows/README.md`.

@@ -1,0 +1,57 @@
+{
+  "id": "vsDailyStatus001",
+  "name": "Daily status",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "triggerAtHour": 9
+            }
+          ]
+        }
+      },
+      "id": "1",
+      "name": "Every day at 09:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [220, 300]
+    },
+    {
+      "parameters": {
+        "command": "\"$HOME/ai-automation-stack/bin/hub-workspace\" status \"__WORKSPACE__\""
+      },
+      "id": "2",
+      "name": "Workspace status",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [440, 300],
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "command": "=\"$HOME/ai-automation-stack/bin/hub-n8n\" notify {{ JSON.stringify({ chat: null, text: 'Status of __WORKSPACE__:\\n' + $json.stdout }).base64Encode() }}"
+      },
+      "id": "3",
+      "name": "Send status",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [660, 300],
+      "executeOnce": true
+    }
+  ],
+  "connections": {
+    "Every day at 09:00": {
+      "main": [[{ "node": "Workspace status", "type": "main", "index": 0 }]]
+    },
+    "Workspace status": {
+      "main": [[{ "node": "Send status", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

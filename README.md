@@ -323,6 +323,7 @@ output/
 ├── output/                      # gitignored: generated videos
 ├── .ai/agents/                  # coding agents that develop this repository
 ├── .ai/skills/                  # skills of the coding agents
+├── .ai/workflows/               # n8n workflows, imported per workspace (see its README.md)
 └── src/
     ├── main.rs                  # AppState, provider/uploader registration, startup
     ├── studio.rs                  # Studio: scheduler + dispatch loop
