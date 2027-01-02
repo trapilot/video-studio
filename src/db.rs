@@ -859,6 +859,11 @@ impl DbManager {
     /// Returns whether this call stored it.
     pub async fn insert_cast_if_empty(&self, profile_id: &str, cast: &[Character]) -> Result<bool, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
+        // Serialize concurrent callers on the profile row, so only one sees it empty.
+        sqlx::query("SELECT id FROM profiles WHERE id = $1 FOR UPDATE")
+            .bind(profile_id)
+            .fetch_optional(&mut *tx)
+            .await?;
         let existing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM characters WHERE profile_id = $1")
             .bind(profile_id)
             .fetch_one(&mut *tx)
