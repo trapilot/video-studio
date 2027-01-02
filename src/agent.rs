@@ -45,19 +45,49 @@ pub fn should_retry(retry_count: i64, max_retry: i64) -> bool {
     retry_count + 1 < max_retry
 }
 
-/// The profile of the production this job belongs to.
+/// The profile of the production this job belongs to, loaded from the
+/// database and validated. The catalog is read per job, so edits apply to the
+/// next job without a restart.
 pub async fn job_profile(
     state: &Arc<AppState>,
     job: &models::Job,
-) -> Result<&'static entities::StudioProfile, AgentError> {
-    let id = state.services.db
+) -> Result<Arc<entities::StudioProfile>, AgentError> {
+    let db = &state.services.db;
+    let id = db
         .get_production_profile(&job.production_id)
         .await
         .map_err(|e| AgentError::Execute(e.to_string()))?
         .ok_or_else(|| AgentError::Execute(format!("Production {} not found", job.production_id)))?;
 
-    entities::profile_by_id(&id)
-        .ok_or_else(|| AgentError::Execute(format!("Production {} uses unknown profile '{}'", job.production_id, id)))
+    let profile = db
+        .load_profile(&id)
+        .await
+        .map_err(AgentError::Execute)?
+        .ok_or_else(|| AgentError::Execute(format!("Production {} uses unknown profile '{}'", job.production_id, id)))?;
+    profile.validate().map_err(AgentError::Execute)?;
+
+    Ok(Arc::new(profile))
+}
+
+/// The category the Producer stored for this job's production, if any.
+pub async fn job_category(
+    state: &Arc<AppState>,
+    job: &models::Job,
+) -> Result<Option<entities::Category>, AgentError> {
+    let db = &state.services.db;
+    let Some(id) = db
+        .get_production_category(&job.production_id)
+        .await
+        .map_err(|e| AgentError::Execute(e.to_string()))?
+    else {
+        return Ok(None);
+    };
+
+    db.load_category(&id)
+        .await
+        .map_err(|e| AgentError::Execute(e.to_string()))?
+        .map(Some)
+        .ok_or_else(|| AgentError::Execute(format!("Production {} uses unknown category '{}'", job.production_id, id)))
 }
 
 #[async_trait]

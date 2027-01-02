@@ -50,10 +50,7 @@ impl RendererAgent {
             return Err("Nothing to render: timeline has no clips".to_string());
         }
 
-        let metadata = FinalCut {
-            title: timeline.title.clone(),
-            video_path: timeline.final_path.clone(),
-        };
+        let metadata = final_cut(timeline);
 
         if tokio::fs::try_exists(&timeline.final_path).await.unwrap_or(false) {
             println!("🎬 [FFmpeg] Final video already rendered");
@@ -260,6 +257,16 @@ async fn run_ffmpeg(args: &[&str]) -> Result<(), String> {
 }
 
 /// Both ffmpeg and ffprobe are needed (ffprobe measures shot length).
+/// The FinalCut handed to the Publisher; carries the publish metadata of the timeline.
+fn final_cut(timeline: &Timeline) -> FinalCut {
+    FinalCut {
+        title: timeline.title.clone(),
+        video_path: timeline.final_path.clone(),
+        description: timeline.description.clone(),
+        hashtags: timeline.hashtags.clone(),
+    }
+}
+
 fn ffmpeg_check() -> Result<(), String> {
     for tool in ["ffmpeg", "ffprobe"] {
         let ok = std::process::Command::new(tool)
@@ -298,6 +305,24 @@ fn escape_filter_path(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn final_cut_carries_metadata() {
+        let timeline = super::Timeline {
+            title: "Stars".into(),
+            final_path: "out/final_video.mp4".into(),
+            video_path: "out/video.mp4".into(),
+            subtitle_path: "out/subtitle.ass".into(),
+            clips: vec![],
+            description: "Why stars twinkle.".into(),
+            hashtags: vec!["Space".into(), "kids".into()],
+        };
+        let cut = super::final_cut(&timeline);
+        assert_eq!(cut.title, "Stars");
+        assert_eq!(cut.video_path, "out/final_video.mp4");
+        assert_eq!(cut.description, "Why stars twinkle.");
+        assert_eq!(cut.hashtags, vec!["Space", "kids"]);
+    }
+
     use super::*;
 
     const VIDEO: VideoConfig = VideoConfig { width: 1080, height: 1920, fps: 25, burn_subtitles: true };
@@ -306,7 +331,7 @@ mod tests {
     fn ass_header_is_not_indented() {
         let tl = Timeline {
             title: "t".into(), final_path: "f".into(), video_path: "v".into(), subtitle_path: "s".into(),
-            clips: vec![],
+            clips: vec![], description: String::new(), hashtags: vec![],
         };
         let ass = build_ass(&tl, &VIDEO);
         assert!(ass.lines().all(|l| !l.starts_with(' ')));
@@ -361,6 +386,8 @@ mod tests {
             video_path: format!("{}/video.mp4", root_str),
             subtitle_path: format!("{}/subtitle.ass", root_str),
             clips,
+            description: String::new(),
+            hashtags: vec![],
         };
         let meta = RendererAgent.execute(&timeline, &VIDEO).await.unwrap();
 

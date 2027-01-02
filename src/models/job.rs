@@ -31,11 +31,20 @@ impl Default for JobStatus {
     }
 }
 
+/// An enabled profile with what the scheduler needs to balance productions.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ProfileQuota {
+    pub id: String,
+    pub productions_per_day: i64,
+    pub youtube_account: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Production {
     pub id: String,
     pub task: String,
     pub topic: Option<String>,
+    pub category_id: Option<String>,
     pub status: ProductionStatus,
     pub created_at: i64,
     pub updated_at: i64,

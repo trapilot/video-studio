@@ -11,7 +11,7 @@ cargo clippy                 # lints
 cargo test                   # unit tests
 cargo test renders -- --ignored   # real FFmpeg render on generated assets (no API calls)
 TEST_DATABASE_URL=postgres://... cargo test postgres -- --ignored   # database tests, needs a PostgreSQL server and a role with CREATEDB
-STUDIO_PROFILE=<id> cargo run   # scheduler + agents, runs forever
+cargo run   # scheduler + agents, runs forever
 ```
 
 - Do not `cargo run` without asking: it calls paid APIs, may open an OAuth browser flow on :8080 and uploads videos publicly to YouTube.
@@ -26,18 +26,20 @@ STUDIO_PROFILE=<id> cargo run   # scheduler + agents, runs forever
 |---|---|
 | Startup, `AppState`, provider and uploader registration | `src/main.rs` |
 | Engine: scheduler task + dispatch loop + pool sizes | `src/studio.rs` (`Studio`) |
-| `Agent` trait, `AgentType`, `AgentPool` (retry/fail), `AgentError`, `job_profile` | `src/agent.rs` |
+| `Agent` trait, `AgentType`, `AgentPool` (retry/fail), `AgentError`, `job_profile`, `job_category` | `src/agent.rs` |
 | Agents | `src/agents/{producer,planner,writer,builder,renderer,publisher,cleaner}.rs`; the shared Gemini JSON call is `src/agents/llm.rs` (`generate_json`) |
 | Payloads, `Motion`, `Transition`, `Position`, `Storyboard::from_llm_json`, `Shot::image_prompt` | `src/entities/storyboard.rs` |
-| Profiles (`StudioProfile`, `PROFILES`) | `src/entities/profile.rs` |
-| Characters (TOML loading, validation, `describe`) | `src/entities/character.rs`, data in `data/characters/` |
+| Profiles (`StudioProfile`, `validate`, test fixtures) | `src/entities/profile.rs` |
+| Categories (`Category`, `choose_next`) | `src/entities/category.rs` |
+| Characters (`Character`, `describe`) | `src/entities/character.rs` |
+| Catalog (profiles, categories, characters) in the database: `load_profile`, `list_enabled_categories`, `category_last_used`, `assign_production_category` | `src/db.rs`, `migrations/0003_catalog.sql`, `migrations/0004_seed_catalog.sql`; docs in `docs/catalog.md` |
 | Queue, productions, topics, OAuth tokens, upload ledger | `src/db.rs`, `migrations/` |
 | `Job`, `Production`, statuses, `OAuthToken` | `src/models/` |
 | Provider manager (keys, round-robin, limits) | `src/provider.rs` |
 | Provider clients | `src/providers/{gemini,cf_worker,eleven_labs}.rs` |
 | Uploaders and manager | `src/uploader.rs`, `src/uploaders/{youtube,tiktok}.rs` |
-| YouTube OAuth (callback server on :8080, refresh) | `src/oauth.rs` |
-| Static settings (`video`, `productions_per_day`, `image`, `tts`, `voice`) | `src/config.rs` |
+| YouTube OAuth, one login per account (callback server on :8080, refresh) | `src/oauth.rs` |
+| Static settings (`video`, `image`, `tts`, `voice`) | `src/config.rs` |
 | Atomic writes, `is_image`, `truncate_chars`, `http_client()` (shared client with timeouts), `extract_json` | `src/helper.rs` |
 
 ## Provider wiring
@@ -70,13 +72,14 @@ Agents never call HTTP APIs directly. They use `state.services.providers.acquire
 - Errors: agents return `AgentError` (`Decode`, `Encode`, `Execute`, `Handoff`); internal helpers return `Result<T, String>`; providers return `ProviderError`. Never panic on external data.
 - Parse LLM output leniently and never `unwrap()` it. Unknown enum values fall back (see `Storyboard::from_llm_json`).
 - Validate character names with `profile.character(name)` (full name or nickname). Store full names.
-- Never hardcode audience, format, language, visual style or publish data. Read them from the profile (`job_profile`). Characters are data files in `data/characters/`, never Rust.
-- Profile ids are persisted in `productions.profile` and used as folder names: do not rename them.
+- Never hardcode audience, format, language, visual style or publish data. Read them from the profile (`job_profile`). Catalog data (profiles, categories, characters) lives in the database, never in Rust; prompt structure stays in Rust, prompt content comes from the catalog.
+- Profile ids are persisted in `productions.profile`: do not rename them. Disable a category or character instead of deleting it.
 - Never log secrets or put keys in URLs (Gemini uses a header). Use `e.without_url()` on reqwest errors.
 - Write generated files atomically with `helper::write_atomic`, or `helper::part_path` plus `helper::commit_part`.
 - Check provider bytes before saving (`helper::is_image`).
-- Logs are emoji-prefixed `println!` per agent (`🧠 [Planner]`, `✍️  [Writer]`, `🔧 [Builder]`, `🎥 [Renderer]`, `📤 [Publisher]`, `📤 [Cleaner]`). Match that.
+- Logs are emoji-prefixed `println!` per agent (`🎬 [Producer]`, `🧠 [Planner]`, `✍️  [Writer]`, `🔧 [Builder]`, `🎥 [Renderer]`, `📤 [Publisher]`, `📤 [Cleaner]`). Match that.
 - LLM-facing enums (`Motion`, `Transition`, `Position`) need an `ALL` entry, `strum` lowercase `Display`/`FromStr`, and serde lowercase. The Writer prompt is built from `ALL`.
+- Planner and Writer prompts are the pure functions `planner::build_prompt` and `writer::build_prompt`; change them with a unit test. Unit tests that need a profile use `entities::profile::fixtures`.
 - Do not run real uploads or `cargo run` unless the user asks.
 
 ## Coding agents (`.ai/`)

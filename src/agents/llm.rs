@@ -5,11 +5,12 @@ use std::sync::Arc;
 use crate::AppState;
 use crate::provider;
 
-/// Ask Gemini for a JSON answer (JSON mode, default temperature and token limit).
+/// Ask Gemini for a JSON answer (JSON mode, default token limit).
 pub async fn generate_json(
     state: &Arc<AppState>,
     system: &str,
     prompt: &str,
+    temperature: Option<f32>,
 ) -> Result<String, String> {
     let provider = &provider::Provider::Gemini;
     let guard = state
@@ -23,7 +24,7 @@ pub async fn generate_json(
         system: system.to_string(),
         prompt: prompt.to_string(),
         json_mode: true,
-        temperature: None,
+        temperature,
         max_tokens: None,
     });
 

@@ -129,6 +129,10 @@ impl Transition {
 pub struct FinalCut {
     pub title: String,
     pub video_path: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub hashtags: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -138,6 +142,10 @@ pub struct Timeline {
     pub video_path: String,
     pub subtitle_path: String,
     pub clips: Vec<Clip>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub hashtags: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default, Clone)]
@@ -147,6 +155,18 @@ pub struct Brief {
     pub main_character: String,
     pub spotlight_characters: Vec<String>,
     pub supporting_characters: Vec<String>,
+    /// One-sentence hook.
+    pub angle: String,
+    /// 2-4 points the video must make, in order.
+    pub key_points: Vec<String>,
+}
+
+/// Payload the Producer hands to the Planner. Informational: the Planner reads
+/// the category from the database, never from this payload.
+#[derive(Debug, Serialize, Deserialize, Default, Clone)]
+pub struct ProductionOrder {
+    #[serde(default)]
+    pub category_id: Option<String>,
 }
 
 impl Brief {
@@ -159,7 +179,32 @@ impl Brief {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Storyboard {
     pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub hashtags: Vec<String>,
     pub shots: Vec<Shot>,
+}
+
+/// Hashtags for publishing: no `#`, only letters, digits and `_`, no
+/// case-insensitive duplicates, at most 5. Stored without `#`.
+pub fn normalize_hashtags(tags: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for tag in tags {
+        let clean: String = tag
+            .trim_start_matches('#')
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        if clean.is_empty() || out.iter().any(|t| t.to_lowercase() == clean.to_lowercase()) {
+            continue;
+        }
+        out.push(clean);
+        if out.len() == 5 {
+            break;
+        }
+    }
+    out
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -287,7 +332,7 @@ pub const MAX_IMAGE_PROMPT_CHARS: usize = 2000;
 
 impl Shot {
     /// Full image prompt: the profile's art style, the Writer's description of
-    /// the shot, each actor's look from their character file, the setting and
+    /// the shot, each actor's look from the character's `visual_template`, the setting and
     /// the camera. Every shot shares the style and character looks, so the
     /// images stay consistent.
     pub fn image_prompt(&self, profile: &super::StudioProfile) -> String {
@@ -305,7 +350,7 @@ impl Shot {
             .collect::<Vec<_>>();
 
         let mut parts = vec![
-            profile.visual_style.to_string(),
+            profile.visual_style.clone(),
             self.visual_prompt.trim().to_string(),
         ];
         if !actors.is_empty() {
@@ -330,7 +375,7 @@ impl Shot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entities::profile_by_id;
+    use crate::entities::profile::fixtures::kids_profile;
 
     fn shot(actors: Vec<Actor>) -> Shot {
         Shot {
@@ -376,14 +421,13 @@ mod tests {
 
     #[test]
     fn image_prompt_uses_style_shot_and_character_look() {
-        crate::entities::character::init_for_tests();
-        let kids = profile_by_id("kids_edu").unwrap();
+        let kids = kids_profile();
         let bin = &kids.cast()[0];
 
         let p = shot(vec![Actor { character: "Bin".into(), action: "pointing".into(), emotion: "amazed".into(), position: Position::Center }])
-            .image_prompt(kids);
+            .image_prompt(&kids);
 
-        assert!(p.starts_with(kids.visual_style));
+        assert!(p.starts_with(&kids.visual_style));
         assert!(p.contains("Bin looks up at the night sky"));
         assert!(p.contains(&bin.visual_anchor()[..40]), "actor look from the character file");
         assert!(p.contains("backyard"));
@@ -414,6 +458,53 @@ mod tests {
         assert_eq!(brief.main_character, "Quốc Khánh");
         assert_eq!(brief.spotlight_characters, vec!["Quốc Khánh"]);
         assert_eq!(brief.supporting_characters, vec!["Nam"]);
+    }
+
+    #[test]
+    fn hashtags_are_clean_unique_and_limited() {
+        let raw: Vec<String> = ["#Science", "science", "a b", "", "x", "y", "z", "w"].map(String::from).to_vec();
+        assert_eq!(normalize_hashtags(&raw), vec!["Science", "ab", "x", "y", "z"]);
+    }
+
+    #[test]
+    fn queued_payloads_still_decode() {
+        let board: Storyboard = serde_json::from_str(
+            r#"{"title":"Stars","shots":[{"shot_id":1,"visual_prompt":"b","motion":"none","transition":"fade","dialogues":[{"character":"Bin","text":"Hi"}]}]}"#,
+        ).unwrap();
+        assert!(board.description.is_empty() && board.hashtags.is_empty());
+
+        let timeline: Timeline = serde_json::from_str(
+            r#"{"title":"Stars","final_path":"a/final_video.mp4","video_path":"a/video.mp4","subtitle_path":"a/s.ass","clips":[]}"#,
+        ).unwrap();
+        assert!(timeline.description.is_empty() && timeline.hashtags.is_empty());
+
+        let cut: FinalCut = serde_json::from_str(r#"{"title":"Stars","video_path":"a/final_video.mp4"}"#).unwrap();
+        assert!(cut.description.is_empty() && cut.hashtags.is_empty());
+
+        let brief: Brief = serde_json::from_str(
+            r#"{"topic":"Why stars twinkle","main_character":"Quốc Khánh","spotlight_characters":["Quốc Khánh"],"supporting_characters":["Nam"]}"#,
+        ).unwrap();
+        assert_eq!(brief.topic, "Why stars twinkle");
+        assert_eq!(brief.supporting_characters, vec!["Nam"]);
+        assert!(brief.angle.is_empty() && brief.key_points.is_empty());
+
+        // An old Planner job carries plain text; the order type must not be needed to decode it.
+        let order: ProductionOrder = serde_json::from_str("{}").unwrap();
+        assert_eq!(order.category_id, None);
+    }
+
+    #[test]
+    fn brief_round_trips_new_fields() {
+        let brief = Brief {
+            topic: "Why is the sky blue?".into(),
+            angle: "Sunlight hides a rainbow".into(),
+            key_points: vec!["Light has colors".into(), "Blue scatters most".into()],
+            ..Brief::default()
+        };
+        let back: Brief = serde_json::from_str(&serde_json::to_string(&brief).unwrap()).unwrap();
+        assert_eq!(back.angle, brief.angle);
+        assert_eq!(back.key_points, brief.key_points);
+        assert_eq!(back.topic, brief.topic);
     }
 
     #[test]
