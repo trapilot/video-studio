@@ -1410,4 +1410,29 @@ mod tests {
         assert_eq!(db.get_production_category("missing").await.unwrap(), None);
         test.drop_schema().await;
     }
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn postgres_concurrent_category_assignment_single_winner() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+        for i in 0..20 {
+            sqlx::query("INSERT INTO categories (id, profile_id, name, description, created_at, updated_at) VALUES ($1, 'kids_life_skills', 'n', 'd', 0, 0)")
+                .bind(format!("extra_{i}"))
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        let id = db.create_production("kids_life_skills", "t".into()).await.unwrap();
+
+        let wanted: Vec<String> = (0..20).map(|i| format!("extra_{i}")).collect();
+        let results = futures::future::join_all(
+            wanted.iter().map(|category| db.assign_production_category(&id, category)),
+        ).await;
+        let winners: std::collections::HashSet<_> = results.into_iter().map(|r| r.unwrap().unwrap()).collect();
+
+        assert_eq!(winners.len(), 1, "every caller sees the same category: {winners:?}");
+        let stored = db.get_production_category(&id).await.unwrap().unwrap();
+        assert!(winners.contains(&stored));
+        test.drop_schema().await;
+    }
 }
