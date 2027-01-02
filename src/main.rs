@@ -111,15 +111,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    match oauth::seed_from_env(&state.services.db, "youtube").await {
-        Ok(true) => println!("🔑 YouTube: using YOUTUBE_REFRESH_TOKEN from the environment"),
-        Ok(false) => {}
-        Err(e) => eprintln!("🔴 YouTube: {}", e),
+    // One YouTube login per account, shared by the profiles that publish with it.
+    let mut profiles_of: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for quota in &enabled {
+        profiles_of.entry(quota.youtube_account.clone()).or_default().push(quota.id.clone());
     }
-
-    if !oauth::has_auth_token(&state.services.db, "youtube").await {
-        oauth::start_oauth_server(&state.services.db, vec![]).await;
+    let mut logins = Vec::new();
+    for (account, profiles) in profiles_of {
+        match oauth::seed_from_env(&state.services.db, &account).await {
+            Ok(true) => println!("🔑 YouTube: account '{}' uses {}", account, oauth::refresh_token_var(&account)),
+            Ok(false) => {}
+            Err(e) => eprintln!("🔴 YouTube: {}", e),
+        }
+        if !oauth::has_auth_token(&state.services.db, &account).await {
+            logins.push(oauth::YoutubeLogin { account, profiles });
+        }
     }
+    oauth::start_oauth_server(&state.services.db, logins).await;
 
     let recovered = state.services.db.recover_interrupted_jobs().await?;
     if recovered > 0 {

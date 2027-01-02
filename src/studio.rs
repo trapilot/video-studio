@@ -150,8 +150,14 @@ impl Studio {
 /// YouTube accounts (of `accounts`) that have a login. A profile whose channel
 /// is not logged in is skipped, so no credits are spent on a video that cannot
 /// be published.
-async fn logged_in_accounts(_db: &crate::db::DbManager, accounts: impl Iterator<Item = String>) -> HashSet<String> {
-    accounts.collect()
+async fn logged_in_accounts(db: &Arc<crate::db::DbManager>, accounts: impl Iterator<Item = String>) -> HashSet<String> {
+    let mut logged_in = HashSet::new();
+    for account in accounts.collect::<HashSet<_>>() {
+        if crate::oauth::has_auth_token(db, &account).await {
+            logged_in.insert(account);
+        }
+    }
+    logged_in
 }
 
 /// One scheduler pass: when no Producer or Planner job is open, start a

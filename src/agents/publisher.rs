@@ -87,7 +87,7 @@ impl Agent for PublisherAgent {
 pub fn youtube_config(profile: &StudioProfile, cut: &FinalCut) -> uploader::ChannelConfig {
     let (description, tags) = publish_metadata(profile, cut);
     uploader::ChannelConfig::Youtube {
-        account: "youtube".to_string(),
+        account: profile.publish.youtube_account.clone(),
         category_id: profile.publish.youtube_category.clone(),
         description,
         tags,
