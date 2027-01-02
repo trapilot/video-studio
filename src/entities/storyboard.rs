@@ -129,6 +129,10 @@ impl Transition {
 pub struct FinalCut {
     pub title: String,
     pub video_path: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub hashtags: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -138,6 +142,10 @@ pub struct Timeline {
     pub video_path: String,
     pub subtitle_path: String,
     pub clips: Vec<Clip>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub hashtags: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default, Clone)]
@@ -464,6 +472,14 @@ mod tests {
             r#"{"title":"Stars","shots":[{"shot_id":1,"visual_prompt":"b","motion":"none","transition":"fade","dialogues":[{"character":"Bin","text":"Hi"}]}]}"#,
         ).unwrap();
         assert!(board.description.is_empty() && board.hashtags.is_empty());
+
+        let timeline: Timeline = serde_json::from_str(
+            r#"{"title":"Stars","final_path":"a/final_video.mp4","video_path":"a/video.mp4","subtitle_path":"a/s.ass","clips":[]}"#,
+        ).unwrap();
+        assert!(timeline.description.is_empty() && timeline.hashtags.is_empty());
+
+        let cut: FinalCut = serde_json::from_str(r#"{"title":"Stars","video_path":"a/final_video.mp4"}"#).unwrap();
+        assert!(cut.description.is_empty() && cut.hashtags.is_empty());
 
         let brief: Brief = serde_json::from_str(
             r#"{"topic":"Why stars twinkle","main_character":"Quốc Khánh","spotlight_characters":["Quốc Khánh"],"supporting_characters":["Nam"]}"#,

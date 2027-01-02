@@ -202,13 +202,20 @@ impl BuilderAgent {
             });
         }
 
-        Ok(Timeline {
-            title: storyboard.title.clone(),
-            final_path: format!("{}/final_video.mp4", &target_path),
-            video_path: format!("{}/video.mp4", &target_path),
-            subtitle_path: format!("{}/subtitle.ass", &target_path),
-            clips,
-        })
+        Ok(timeline_from(storyboard, clips, &target_path))
+    }
+}
+
+/// The Timeline handed to the Renderer; carries the publish metadata of the storyboard.
+fn timeline_from(storyboard: &Storyboard, clips: Vec<Clip>, output: &str) -> Timeline {
+    Timeline {
+        title: storyboard.title.clone(),
+        final_path: format!("{}/final_video.mp4", output),
+        video_path: format!("{}/video.mp4", output),
+        subtitle_path: format!("{}/subtitle.ass", output),
+        clips,
+        description: String::new(),
+        hashtags: vec![],
     }
 }
 
@@ -513,6 +520,20 @@ pub fn stable_seed(s: &str) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn timeline_carries_metadata() {
+        let board: Storyboard = serde_json::from_str(
+            r#"{"title":"Stars","description":"Why stars twinkle.","hashtags":["Space","kids"],"shots":[]}"#,
+        ).unwrap();
+        let timeline = super::timeline_from(&board, vec![], "out");
+        assert_eq!(timeline.title, "Stars");
+        assert_eq!(timeline.final_path, "out/final_video.mp4");
+        assert_eq!(timeline.video_path, "out/video.mp4");
+        assert_eq!(timeline.subtitle_path, "out/subtitle.ass");
+        assert_eq!(timeline.description, "Why stars twinkle.");
+        assert_eq!(timeline.hashtags, vec!["Space", "kids"]);
+    }
+
     use super::*;
 
     #[test]

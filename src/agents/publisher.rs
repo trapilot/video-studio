@@ -7,6 +7,7 @@ use crate::AppState;
 use crate::agent::*;
 use crate::models::*;
 use crate::entities::*;
+use crate::helper;
 use crate::uploader;
 
 
@@ -84,5 +85,51 @@ impl Agent for PublisherAgent {
             .map_err(|e| AgentError::Handoff(e.to_string()))?;
 
         Ok(())
+    }
+}
+/// Description and tags of a video: its own (from the Writer) merged with the
+/// channel's (from the profile).
+pub fn publish_metadata(_profile: &StudioProfile, _cut: &FinalCut) -> (String, Vec<String>) {
+    (String::new(), vec![])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entities::profile::fixtures::kids_profile;
+
+    fn cut(description: &str, hashtags: &[&str]) -> FinalCut {
+        FinalCut {
+            title: "t".into(),
+            video_path: "v.mp4".into(),
+            description: description.into(),
+            hashtags: hashtags.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn publish_metadata_merges_profile_and_video() {
+        let kids = kids_profile();
+        let (description, tags) = publish_metadata(&kids, &cut("Learn <why> the sky is blue.", &["Science", "education"]));
+        assert_eq!(
+            description,
+            format!("Learn why the sky is blue.\n\n{}\n\n#Science #education", kids.publish.description)
+        );
+        let mut expected = kids.publish.tags.clone();
+        expected.push("Science".into());
+        assert_eq!(tags, expected, "`education` is already a profile tag");
+
+        let (description, tags) = publish_metadata(&kids, &cut("", &[]));
+        assert_eq!(description, kids.publish.description);
+        assert_eq!(tags, kids.publish.tags);
+
+        let mut many = kids_profile();
+        many.publish.tags = (0..100).map(|i| format!("tag{:016}", i)).collect();
+        let (_, tags) = publish_metadata(&many, &cut("", &[]));
+        assert!(!tags.is_empty() && tags.len() < 100);
+        assert!(tags.iter().map(|t| t.chars().count() + 1).sum::<usize>() <= 450);
+
+        let (description, _) = publish_metadata(&kids, &cut(&"é".repeat(6000), &[]));
+        assert_eq!(description.chars().count(), 4900);
     }
 }
