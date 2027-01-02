@@ -8,11 +8,11 @@ After the first G8 review (PR #2 at `d25dc64`), the user gave the video types th
 
 ### R1. Catalog content — `0004_seed_catalog.sql`
 
-- Keep `kids_edu` and `explainer` with their current seed (profile, categories and, for `kids_edu`, characters), but set `enabled = FALSE`. Old productions still load them.
-- Add the four profiles below. Columns that are not listed take these values: `language = 'English'`; `duration_min/max = 45/75`; `shot_min/max = 8/15` (`whodunit` uses 8/14).
-- `KIDS_RULES` means the eight `content_rules` of the seeded `kids_edu` (the five original ones, then the three added in §2), in that order.
-- `KIDS_STYLE` means the `visual_style` of `kids_edu`.
-- Copy characters with `INSERT INTO characters (profile_id, sort_order, enabled, spotlight, name, nickname, ...every other column...) SELECT '<new profile>', sort_order, enabled, spotlight, name, nickname, ... FROM characters WHERE profile_id = 'kids_edu' ON CONFLICT (profile_id, name) DO NOTHING`.
+- **Remove `kids_edu` and `explainer` from the seed** (their profile rows, their 11 categories and the `kids_edu` characters): the user asked to keep only the four new types. Old productions of those profiles can no longer load their profile; a job still queued for one fails with `uses unknown profile`, which is accepted. Tests that used `kids_edu`, `kids_why_nature` and the other old ids switch to the new ids (for example `kids_life_skills`, `life_healthy_habits`), and `fixtures::kids_profile()` takes the `kids_life_skills` values; `fixtures::explainer_profile()` is replaced by `fixtures::whodunit_profile()` wherever a narrator-only profile is needed.
+- Seed exactly the four profiles below. Columns that are not listed take these values: `language = 'English'`; `duration_min/max = 45/75`; `shot_min/max = 8/15` (`whodunit` uses 8/14).
+- `KIDS_RULES` means these eight rules, in this order: `Every shot must contain dialogue from the characters.`, `Content and visual prompts must be kid-friendly.`, `Suitable for the main character's age.`, `No Chinese elements.`, `Use English context only.`, `Use simple words a five-year-old understands.`, `Show a small problem or question, never real danger; every worry ends calmly and safely.`, `No brand names, real celebrities or copyrighted characters.`
+- `KIDS_STYLE` means `3D Pixar style animation, bright colors, soft lighting, child-friendly`.
+- `FAMILY_CAST` means the four character rows now in `0004` under `kids_edu` (Quốc Khánh, Hoàng Yến, Nam, Diễm Sương), with every column value unchanged except `profile_id`: insert them once for `kids_life_skills` and once for `kids_english`. Their text stays byte-identical to the TOML files on `main`.
 
 **Profile `kids_life_skills`** (enabled):
 
@@ -29,7 +29,7 @@ After the first G8 review (PR #2 at `d25dc64`), the user gave the video types th
 | publish_tags | `kids`, `life skills`, `cartoon`, `education`, `children`, `parenting` |
 | youtube_category / made_for_kids | `27` / TRUE |
 | productions_per_day / youtube_account | 3 / `youtube` |
-| characters | copy of the `kids_edu` cast |
+| characters | FAMILY_CAST |
 
 `structure` of every `kids_life_skills` category:
 `Shot 1: the main character meets a small everyday problem. Middle shots: the characters try, make a small mistake or ask an adult, one small step per shot. Payoff: the skill, shown as simple steps the child can copy. Last shot: the main character does the skill proudly and says the lesson in their own words.`
@@ -58,7 +58,7 @@ After the first G8 review (PR #2 at `d25dc64`), the user gave the video types th
 | publish_tags | `learn english`, `english for kids`, `kids`, `cartoon`, `vocabulary` |
 | youtube_category / made_for_kids | `27` / TRUE |
 | productions_per_day / youtube_account | 3 / `youtube_english` |
-| characters | copy of the `kids_edu` cast |
+| characters | FAMILY_CAST |
 
 `structure` of every `kids_english` category:
 `Shot 1: the main character meets a situation that needs the new words. Middle shots: a family member says each new word while showing it, and the child repeats it. Payoff: the child uses the new words in one sentence. Last shot: a quick recap of every new word.`
@@ -130,9 +130,9 @@ After the first G8 review (PR #2 at `d25dc64`), the user gave the video types th
 
 The pipeline still makes vertical 9:16 videos of at most 600 s. `cultivation_saga` is stored disabled for later work: true long-form 16:9 episodes with continuity between episodes are a separate task, and `docs/catalog.md` says so.
 
-Seeded totals: 6 profiles (2 enabled), 32 categories (6 + 5 + 6 + 6 + 6 + 3), 12 characters (4 each in `kids_edu`, `kids_life_skills` and `kids_english`).
+Seeded totals: 4 profiles (2 enabled), 21 categories (6 + 6 + 6 + 3), 8 characters (4 each in `kids_life_skills` and `kids_english`).
 
-For each `youtube_account`, the value `youtube` is the existing stored login (the `oauth_tokens` row `youtube`). It goes to `kids_life_skills`, which continues the original kids channel. `kids_edu` also uses `youtube`, and `explainer` uses `youtube_explainer`.
+For each `youtube_account`, the value `youtube` is the existing stored login (the `oauth_tokens` row `youtube`). It goes to `kids_life_skills`, which continues the original kids channel.
 
 ### R2. Schema additions — `0003_catalog.sql`
 
@@ -196,8 +196,8 @@ Every statement of `0003` uses `IF NOT EXISTS` (`CREATE TABLE`, `CREATE INDEX`, 
 
 | ID | Change |
 |---|---|
-| S1 | Rewritten. `list_profile_ids` = `[cultivation_saga, explainer, kids_edu, kids_english, kids_life_skills, whodunit]`. All six load and `validate()`. Enabled are exactly `kids_life_skills` and `whodunit`. Enabled category counts per profile: kids_edu 6, explainer 5, kids_life_skills 6, kids_english 6, whodunit 6, cultivation_saga 3. `kids_life_skills` and `kids_english` casts equal the `kids_edu` cast (names, nicknames, spotlight, visual_template). `whodunit` and `cultivation_saga` casts are empty. Accounts: kids_edu and kids_life_skills `youtube`, explainer `youtube_explainer`, kids_english `youtube_english`, whodunit `youtube_mystery`, cultivation_saga `youtube_cultivation`. `whodunit` has made_for_kids FALSE and category `24`. |
-| S2 | Counts become `(6, 32, 12)`. |
+| S1 | Rewritten. `list_profile_ids` = `[cultivation_saga, kids_english, kids_life_skills, whodunit]`. All four load and `validate()`. Enabled are exactly `kids_life_skills` and `whodunit`. Enabled category counts per profile: kids_life_skills 6, kids_english 6, whodunit 6, cultivation_saga 3; `kids_life_skills` starts with `life_healthy_habits`. `kids_life_skills` and `kids_english` casts are `[Quốc Khánh, Hoàng Yến, Nam, Diễm Sương]` with nicknames `[Bin, Hoàng Yến, Nam, Suong]`, only the first spotlight, equal to each other field by field, and `visual_anchor()` has no `{age}`. `whodunit` and `cultivation_saga` casts are empty. Accounts: kids_life_skills `youtube`, kids_english `youtube_english`, whodunit `youtube_mystery`, cultivation_saga `youtube_cultivation`. `whodunit` has made_for_kids FALSE and category `24`. `load_profile("kids_edu")` and `load_profile("explainer")` are `None`. |
+| S2 | Counts become `(4, 21, 8)`. |
 | S10 | Removed (`STUDIO_PROFILE` is removed). Replaced by S27. |
 | S14 | `scheduler_waits_for_producer_and_planner` uses the two-argument `should_create_production`. |
 | S15 | Asserts the new rule 6 text. |
@@ -212,7 +212,7 @@ Stress run: unchanged (`postgres_concurrent`, 20/20).
 
 ### R7. Acceptance criteria changes
 
-- AC1: the catalog holds the 6 profiles of R1, exactly 2 of them enabled, with 32 categories and 12 characters (S1, S2).
+- AC1: the catalog holds only the 4 profiles of R1, exactly 2 of them enabled, with 21 categories and 8 characters; `kids_edu` and `explainer` are gone (S1, S2).
 - AC4: startup refuses zero enabled profiles or an invalid enabled profile (G8 reads `main.rs`; S8).
 - AC3 `git grep` also covers `STUDIO_PROFILE` and `DEFAULT_PROFILE_ID` in `src/` and `.env.example`. The only allowed hit is the warning string in `main.rs`.
 - New AC11: each enabled profile publishes to its own `youtube_account`. The scheduler only starts videos for profiles whose account is logged in, and balances the daily quotas (S27-S31).
